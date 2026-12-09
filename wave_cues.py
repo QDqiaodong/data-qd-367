@@ -6,6 +6,8 @@ import hmac
 import json
 import os
 import shutil
+import signal
+import stat
 import struct
 import tempfile
 
@@ -16,6 +18,21 @@ SEGMENT_FRAMES = 4096
 DIGEST_SIZE = 32
 STATUS_OK = 'ok'
 STATUS_DAMAGED = 'damaged'
+
+# In-place redaction (redact_wave / recover_redaction).
+REDACT_MAX_PCM = 64 * 1024 * 1024
+REDACT_MAX_CUES = 256
+REDACT_MAX_REQUESTS = 32
+REDACT_MAX_COVERED = 8 * 1024 * 1024
+REDACT_WRITE_BLOCK = 256 * 1024
+REDACT_COPY_BLOCK = 64 * 1024
+REDACT_JOURNAL_MAGIC = b'WCRJ1\n'
+REDACT_CUE_MAGIC = b'RDC1'          # tombstone kind inside a cue record
+REDACT_STATE_PREPARED = 'prepared'
+REDACT_STATE_COMMITTED = 'committed'
+REDACT_STATE_ROLLED_BACK = 'rolled-back'
+REDACT_TARGET_ORIGINAL = 'original'
+REDACT_TARGET_REDACTED = 'redacted'
 
 # CaptureArchive limits.
 CAPTURE_MAX_PCM = 64 * 1024 * 1024
@@ -70,6 +87,9 @@ def cue_offsets(source, size):
         raise WaveError('cue count does not match chunk size')
     offsets = {}
     for cue, _, kind, chunk, block, offset in struct.iter_unpack('<II4sIII', exact(source, size - 4)):
+        if kind == REDACT_CUE_MAGIC:
+            # Slot tombstoned in place by redact_wave; the cue is withdrawn.
+            continue
         if cue in offsets or kind != b'data' or chunk or block:
             raise WaveError('duplicate cue or unsupported cue addressing')
         offsets[cue] = offset
@@ -1235,3 +1255,680 @@ class CaptureArchive:
                     os.unlink(os.path.join(self.directory, name))
                 except FileNotFoundError:
                     pass
+
+
+# ====================================================================== Redaction
+#
+# In-place, crash-safe WAVE redaction.  The archive inode is mutated
+# directly (never replaced), so every pre-existing hard link and open read
+# handle observes the redacted bytes.  A single framed journal next to the
+# archive records every overwritten byte range; recovery replays the journal
+# either as a rollback to the pre-edit archive (default) or as a roll-forward
+# to the complete redacted archive.  Journal bytes are streamed in bounded
+# blocks so the extra Python heap stays far below 12 MiB even for the 8 MiB
+# covered-PCM limit.
+
+class _RedactJournalCorrupt(Exception):
+    pass
+
+
+class _RedactLock:
+    """Exclusive flock on the per-archive redaction lock file.
+
+    The lock is tied to the open file description; a hard-killed caller
+    releases it by kernel cleanup.
+    """
+
+    def __init__(self, lock_path):
+        self._fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except OSError:
+            os.close(self._fd)
+            raise
+
+    def release(self):
+        if self._fd >= 0:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+
+
+def _crash_hook(point):
+    """Test-only deterministic crash injection (inert unless env is set).
+
+    The acceptance worker arms ``WAVE_CUES_REDACT_CRASH`` and is then killed
+    with SIGKILL at the named mid-write point, exercising the same crash
+    semantics as an external ``kill -9``.
+    """
+    if os.environ.get('WAVE_CUES_REDACT_CRASH') == point:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def _redact_paths(path):
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if isinstance(path, bytes):
+        path = os.fsdecode(path)
+    if not isinstance(path, str) or not path:
+        raise WaveError('path must be a non-empty file path')
+    archive = os.path.abspath(path)
+    directory = os.path.dirname(archive)
+    base = os.path.basename(archive)
+    if not directory or not base:
+        raise WaveError('invalid archive path')
+    prefix = os.path.join(directory, '.' + base + '.redact')
+    return archive, directory, prefix + '-lock', prefix + '-journal'
+
+
+def _frame(tag, payload):
+    return struct.pack('<4sI', tag, len(payload)) + payload
+
+
+def _read_frame_header(handle):
+    header = handle.read(8)
+    if len(header) != 8:
+        raise _RedactJournalCorrupt('truncated journal frame header')
+    tag, length = struct.unpack('<4sI', header)
+    return tag, length
+
+
+def _load_redaction_journal(journal_path):
+    """Parse the journal enough to obtain manifest and latest state.
+
+    Large UNDO/REDO blobs are skipped with seeks rather than buffered.
+    A torn trailing STATE frame (only state is ever appended) is ignored.
+    """
+    try:
+        with open(journal_path, 'rb') as handle:
+            if handle.read(len(REDACT_JOURNAL_MAGIC)) != REDACT_JOURNAL_MAGIC:
+                raise _RedactJournalCorrupt('bad journal magic')
+            file_size = os.fstat(handle.fileno()).st_size
+            manifest = None
+            state = REDACT_STATE_PREPARED
+            while True:
+                header = handle.read(8)
+                if not header:
+                    break
+                if len(header) < 8:
+                    break  # torn append
+                tag, length = struct.unpack('<4sI', header)
+                if length > REDACT_MAX_PCM + MAX_METADATA * 4:
+                    raise _RedactJournalCorrupt('journal frame too large')
+                if tag == b'MANI':
+                    payload = handle.read(length)
+                    if len(payload) != length:
+                        raise _RedactJournalCorrupt('truncated manifest')
+                    try:
+                        manifest = json.loads(payload.decode('utf-8'))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise _RedactJournalCorrupt('invalid manifest') from exc
+                elif tag == b'STAT':
+                    payload = handle.read(length)
+                    if len(payload) != length:
+                        break  # torn state append; previous state stands
+                    try:
+                        state = json.loads(payload.decode('utf-8')).get(
+                            'state', state)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        break
+                else:
+                    if handle.tell() + length > file_size:
+                        raise _RedactJournalCorrupt('truncated journal blob')
+                    handle.seek(length, os.SEEK_CUR)
+            if manifest is None:
+                raise _RedactJournalCorrupt('journal has no manifest')
+            if state not in (REDACT_STATE_PREPARED, REDACT_STATE_COMMITTED,
+                             REDACT_STATE_ROLLED_BACK):
+                state = REDACT_STATE_PREPARED
+            return {'manifest': manifest, 'state': state}
+    except OSError as exc:
+        raise _RedactJournalCorrupt(str(exc)) from exc
+
+
+def _append_journal_state(journal_path, state):
+    payload = json.dumps({'state': state}, separators=(',', ':')).encode('utf-8')
+    with open(journal_path, 'ab') as handle:
+        handle.write(_frame(b'STAT', payload))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _fsync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _copy_range(src, dst, offset, length):
+    """Copy exactly ``length`` bytes from src[offset:] to dst."""
+    src.seek(offset)
+    done = 0
+    while done < length:
+        chunk = src.read(min(REDACT_COPY_BLOCK, length - done))
+        if not chunk:
+            raise WaveError('unexpected end while backing up archive bytes')
+        dst.write(chunk)
+        done += len(chunk)
+
+
+def _copy_journal_blob(journal, wave, length, offset, crash_after_first=False,
+                       crash_point=None):
+    """Stream ``length`` journal bytes onto ``wave`` at ``offset``."""
+    wave.seek(offset)
+    done = 0
+    first = True
+    while done < length:
+        chunk = journal.read(min(REDACT_COPY_BLOCK, length - done))
+        if not chunk:
+            raise _RedactJournalCorrupt('journal blob ended early')
+        wave.write(chunk)
+        done += len(chunk)
+        if first:
+            first = False
+            if crash_after_first and crash_point is not None:
+                _crash_hook(crash_point)
+
+
+def _write_silence(wave, offset, length, value, crash_after_first=False,
+                   crash_point=None):
+    """Overwrite ``length`` bytes at ``offset`` with one sample's silence."""
+    wave.seek(offset)
+    block = bytes([value]) * REDACT_WRITE_BLOCK
+    done = 0
+    first = True
+    while done < length:
+        size = min(REDACT_WRITE_BLOCK, length - done)
+        wave.write(block[:size])
+        done += size
+        if first:
+            first = False
+            if crash_after_first and crash_point is not None:
+                _crash_hook(crash_point)
+
+
+def _assert_silence_range(handle, offset, length, value):
+    handle.seek(offset)
+    expected = bytes([value]) * REDACT_COPY_BLOCK
+    done = 0
+    while done < length:
+        want = min(REDACT_COPY_BLOCK, length - done)
+        chunk = handle.read(want)
+        if not chunk:
+            raise WaveError('unexpected end while verifying redaction')
+        if chunk != expected[:len(chunk)]:
+            raise WaveError('redacted PCM is not silence')
+        done += len(chunk)
+
+
+def _validate_redact_cues(cues, view):
+    if isinstance(cues, (str, bytes)):
+        raise WaveError('cues must be a sequence of cue ids')
+    try:
+        cue_ids = list(cues)
+    except TypeError as exc:
+        raise WaveError('cues must be a sequence of cue ids') from exc
+    if not 1 <= len(cue_ids) <= REDACT_MAX_REQUESTS:
+        raise WaveError('cues must contain between 1 and 32 cue ids')
+    result = []
+    seen = set()
+    for cue_id in cue_ids:
+        if isinstance(cue_id, bool) or not isinstance(cue_id, int):
+            raise WaveError('cue id must be an integer')
+        if cue_id in seen:
+            raise WaveError('cue ids must be distinct')
+        seen.add(cue_id)
+        region = view._regions.get(cue_id)
+        if region is None:
+            raise WaveError('unknown cue')
+        if region.frame_count <= 0:
+            raise WaveError('each requested cue must be an interval with length')
+        result.append(cue_id)
+    return result
+
+
+def _scan_redaction_layout(handle, file_size):
+    """Record exact absolute spans of the cue chunk and adtl subchunks."""
+    handle.seek(0)
+    exact(handle, 12)  # envelope already validated by WaveCues
+    cue_info = None
+    subchunks = []
+    for kind, payload_start, size in chunks(handle, file_size):
+        if kind == b'cue ':
+            if size < 4 or size > MAX_METADATA:
+                raise WaveError('invalid cue size')
+            count, = struct.unpack('<I', exact(handle, 4))
+            if size != 4 + 24 * count:
+                raise WaveError('cue count does not match chunk size')
+            records = exact(handle, 24 * count)
+            slots = {}
+            for index in range(count):
+                record = records[24 * index:24 * (index + 1)]
+                cue_id, _position, record_kind, _c, _b, _off = \
+                    struct.unpack('<II4sIII', record)
+                if record_kind == REDACT_CUE_MAGIC:
+                    continue  # tombstone from an earlier committed redaction
+                slots[cue_id] = payload_start + 4 + 24 * index
+            cue_info = {
+                'header': payload_start - 8,
+                'payload': payload_start,
+                'size': size,
+                'count': count,
+                'slots': slots,
+            }
+        elif kind == b'LIST':
+            if exact(handle, 4) != b'adtl':
+                continue
+            end = payload_start + size
+            for sub_kind, sub_start, sub_size in chunks(handle, end):
+                cue_id = None
+                if sub_kind in (b'labl', b'ltxt') and sub_size >= 4:
+                    cue_id, = struct.unpack('<I', exact(handle, 4))
+                subchunks.append({
+                    'kind': sub_kind,
+                    'hdr': sub_start - 8,
+                    'payload': sub_start,
+                    'size': sub_size,
+                    'span': 8 + sub_size + (sub_size & 1),
+                    'cue': cue_id,
+                })
+    if cue_info is None:
+        raise WaveError('WAVE has no cue chunk')
+    return {'cue': cue_info, 'subchunks': subchunks}
+
+
+def _build_redaction_plan(archive, handle, view, cues):
+    cue_ids = _validate_redact_cues(cues, view)
+    stride = view._stride
+    bits = view._bits
+    data_start = view._data_start
+    pcm_bytes = view._total_frames * stride
+    if pcm_bytes > REDACT_MAX_PCM:
+        raise WaveError('PCM exceeds the 64 MiB redaction limit')
+
+    layout = _scan_redaction_layout(handle, os.fstat(handle.fileno()).st_size)
+    if layout['cue']['count'] > REDACT_MAX_CUES:
+        raise WaveError('cue count exceeds the 256 cue limit')
+
+    # Merge the selected frame intervals into disjoint mute spans.  Distinct
+    # covered PCM bytes are the union of these frame spans times the stride.
+    selected = [view._regions[cid] for cid in cue_ids]
+    ordered = sorted((r.first_frame, r.first_frame + r.frame_count)
+                     for r in selected)
+    mute_spans = []
+    for first, end in ordered:
+        if mute_spans and first <= mute_spans[-1][1]:
+            if end > mute_spans[-1][1]:
+                mute_spans[-1][1] = end
+        else:
+            mute_spans.append([first, end])
+    covered_bytes = sum(end - first for first, end in mute_spans) * stride
+    if covered_bytes > REDACT_MAX_COVERED:
+        raise WaveError('selected intervals cover more than 8 MiB of PCM')
+
+    silence = 0x80 if bits == 8 else 0x00  # 8-bit PCM is unsigned
+
+    removed = []
+    for region in view.regions:
+        if region.frame_count > 0:
+            a = region.first_frame
+            b = a + region.frame_count
+            hits = any(a < mute_end and mute_start < b
+                       for mute_start, mute_end in mute_spans)
+        else:
+            point = region.first_frame
+            hits = any(mute_start <= point < mute_end
+                       for mute_start, mute_end in mute_spans)
+        if hits:
+            removed.append(region.cue)
+    removed_set = set(removed)
+    if not set(cue_ids).issubset(removed_set):
+        raise WaveError('internal redaction plan error')
+
+    patches = []
+    for first, end in mute_spans:
+        patches.append({
+            't': 'pcm',
+            'off': data_start + first * stride,
+            'len': (end - first) * stride,
+        })
+
+    tombstone = struct.pack('<II4sIII', 0xFFFFFFFF, 0, REDACT_CUE_MAGIC,
+                            0, 0, 0)
+    for cue_id in removed:
+        slot = layout['cue']['slots'].get(cue_id)
+        if slot is None:
+            raise WaveError('cue record missing for cue %d' % cue_id)
+        patches.append({'t': 'meta', 'off': slot, 'len': 24,
+                         'new': tombstone})
+
+    for sub in layout['subchunks']:
+        if sub['kind'] not in (b'labl', b'ltxt') or sub['cue'] not in removed_set:
+            continue
+        handle.seek(sub['hdr'])
+        span_bytes = exact(handle, sub['span'])
+        new_span = bytearray(span_bytes)
+        # Turn the withdrawn annotation subchunk into an unknown padding
+        # subchunk of identical span and zero its payload (cue id + text).
+        new_span[0:4] = b'pad '
+        new_span[8:8 + sub['size']] = b'\0' * sub['size']
+        patches.append({
+            't': 'meta',
+            'off': sub['hdr'],
+            'len': sub['span'],
+            'new': bytes(new_span),
+        })
+
+    manifest = {
+        'format': 'wave-cues-redaction-journal',
+        'version': 1,
+        'path': archive,
+        'size': os.path.getsize(archive),
+        'silence': silence,
+        'stride': stride,
+        'data_start': data_start,
+        'mute_spans': mute_spans,
+        'removed': removed,
+        'baseline_regions': [
+            [r.cue, r.first_frame, r.frame_count, r.label]
+            for r in view.regions
+        ],
+        'patches': [
+            {'t': p['t'], 'off': p['off'], 'len': p['len']}
+            for p in patches
+        ],
+    }
+    return manifest, patches
+
+
+def _write_redaction_journal(journal_path, directory, wave_handle,
+                              patches, manifest):
+    manifest_bytes = json.dumps(
+        manifest, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    undo_total = sum(p['len'] for p in patches)
+    redo_total = sum(len(p['new']) for p in patches if p['t'] == 'meta')
+    with open(journal_path, 'wb') as journal:
+        journal.write(REDACT_JOURNAL_MAGIC)
+        journal.write(_frame(b'MANI', manifest_bytes))
+        journal.write(struct.pack('<4sI', b'UNDO', undo_total))
+        for patch in patches:
+            _copy_range(wave_handle, journal, patch['off'], patch['len'])
+        journal.write(struct.pack('<4sI', b'REDO', redo_total))
+        for patch in patches:
+            if patch['t'] == 'meta':
+                journal.write(patch['new'])
+        journal.flush()
+        os.fsync(journal.fileno())
+    _fsync_directory(directory)
+
+
+def _apply_redaction(wave_handle, patches, silence):
+    pcm_seen = False
+    for patch in patches:
+        if patch['t'] == 'pcm':
+            hook = 'edit-pcm-partial' if not pcm_seen else None
+            pcm_seen = True
+            _write_silence(wave_handle, patch['off'], patch['len'], silence,
+                            crash_after_first=hook is not None,
+                            crash_point=hook)
+        else:
+            wave_handle.seek(patch['off'])
+            wave_handle.write(patch['new'])
+        # Push each patch out of Python's userspace buffer so a kill at any
+        # point leaves a recoverable on-disk prefix of the planned edits.
+        wave_handle.flush()
+    wave_handle.flush()
+    os.fsync(wave_handle.fileno())
+
+
+def _verify_redacted_state(archive, expected_regions, removed_ids,
+                           mute_spans, data_start, stride, silence):
+    with open(archive, 'rb') as handle:
+        view = WaveCues(handle)
+        if view.regions != tuple(expected_regions):
+            raise WaveError('redaction verification failed: '
+                            'annotation directory mismatch')
+        for cue_id in removed_ids:
+            if cue_id in view._regions:
+                raise WaveError('withdrawn cue %d is still registered' % cue_id)
+        for first, end in mute_spans:
+            _assert_silence_range(
+                handle, data_start + first * stride,
+                (end - first) * stride, silence)
+    return view
+
+
+def _open_journal_payloads(journal_path):
+    """Open journal and position at the start of its UNDO frame payload."""
+    journal = open(journal_path, 'rb')
+    try:
+        if journal.read(len(REDACT_JOURNAL_MAGIC)) != REDACT_JOURNAL_MAGIC:
+            raise _RedactJournalCorrupt('bad journal magic')
+        tag, length = _read_frame_header(journal)
+        if tag != b'MANI':
+            raise _RedactJournalCorrupt('journal does not start with manifest')
+        journal.seek(length, os.SEEK_CUR)
+        tag, undo_length = _read_frame_header(journal)
+        if tag != b'UNDO':
+            raise _RedactJournalCorrupt('missing undo frame')
+        return journal, undo_length
+    except BaseException:
+        journal.close()
+        raise
+
+
+def redact_wave(path, cues):
+    """In-place redact privacy-marked intervals in a sealed WAVE archive.
+
+    Mutes every channel of the selected cue intervals with the format's
+    silence sample, withdraws overlapping range annotations and in-range
+    point annotations (erasing their cue records and label text), and leaves
+    the file length, PCM start, format and every unrelated chunk at its
+    original offset.  The same inode is mutated, so hard links and open
+    handles see the result.
+
+    Returns ``None`` on success.  Validation/format/I/O failures raise
+    :class:`WaveError` with the archive untouched; a killed or failed edit
+    leaves a journal that :func:`recover_redaction` can replay.
+    """
+    archive, directory, lock_path, journal_path = _redact_paths(path)
+    try:
+        lock = _RedactLock(lock_path)
+    except OSError as exc:
+        raise WaveError('redaction failed: %s' % exc) from exc
+    try:
+        state = None
+        if os.path.isfile(journal_path):
+            try:
+                state = _load_redaction_journal(journal_path)['state']
+            except _RedactJournalCorrupt:
+                state = 'corrupt'
+        if state == REDACT_STATE_PREPARED:
+            raise WaveError(
+                'an unrecovered redaction is pending; '
+                'call recover_redaction(path) first')
+        # A terminal (committed/rolled-back) or corrupt journal belongs to a
+        # previous transaction; _write_redaction_journal truncates it when
+        # the new transaction is published.  Validation failures before that
+        # point leave the previous terminal state's journal untouched.
+
+        stat_result = os.stat(archive)
+        if not stat.S_ISREG(stat_result.st_mode):
+            raise WaveError('redaction target must be a regular WAVE file')
+        if not os.access(archive, os.W_OK):
+            raise WaveError('redaction target is not writable')
+
+        try:
+            with open(archive, 'r+b') as wave_handle:
+                view = WaveCues(wave_handle)
+                manifest, patches = _build_redaction_plan(
+                    archive, wave_handle, view, cues)
+                _write_redaction_journal(
+                    journal_path, directory, wave_handle, patches, manifest)
+                _apply_redaction(wave_handle, patches, manifest['silence'])
+
+            expected_regions = [
+                region for region in view.regions
+                if region.cue not in set(manifest['removed'])
+            ]
+            _verify_redacted_state(
+                archive, expected_regions, manifest['removed'],
+                manifest['mute_spans'], manifest['data_start'],
+                manifest['stride'], manifest['silence'])
+            _append_journal_state(journal_path, REDACT_STATE_COMMITTED)
+        except WaveError:
+            raise
+        except OSError as exc:
+            raise WaveError('redaction I/O failure: %s' % exc) from exc
+        return None
+    except WaveError:
+        raise
+    except OSError as exc:
+        raise WaveError('redaction failed: %s' % exc) from exc
+    finally:
+        lock.release()
+
+
+def recover_redaction(path, target=None):
+    """Recover an interrupted :func:`redact_wave` on the same inode.
+
+    With the default (``target=None`` or ``'original'``) the journal's
+    backed-up bytes are written back, restoring the complete pre-edit
+    archive.  With ``target='redacted'`` the planned patches are replayed to
+    completion, restoring the complete redacted archive.  Recovery is
+    idempotent and safe to kill and re-run; when no transaction is pending
+    it is a no-op that leaves the archive unchanged.  Returns ``None``.
+    """
+    if target is None:
+        target = REDACT_TARGET_ORIGINAL
+    if target not in (REDACT_TARGET_ORIGINAL, REDACT_TARGET_REDACTED):
+        raise WaveError('recovery target must be %r or %r'
+                        % (REDACT_TARGET_ORIGINAL, REDACT_TARGET_REDACTED))
+    archive, _directory, lock_path, journal_path = _redact_paths(path)
+    try:
+        lock = _RedactLock(lock_path)
+    except OSError as exc:
+        raise WaveError('recovery failed: %s' % exc) from exc
+    try:
+        if not os.path.isfile(journal_path):
+            return None
+        try:
+            journal = _load_redaction_journal(journal_path)
+        except _RedactJournalCorrupt:
+            # A journal that never became complete can only have been killed
+            # while it was being written, before any WAVE byte changed.
+            try:
+                os.unlink(journal_path)
+            except OSError:
+                pass
+            return None
+        if journal['state'] != REDACT_STATE_PREPARED:
+            return None
+
+        manifest = journal['manifest']
+        try:
+            if target == REDACT_TARGET_ORIGINAL:
+                _replay_rollback(archive, journal_path, manifest)
+                baseline = [Region(*entry)
+                             for entry in manifest['baseline_regions']]
+                _verify_redacted_state(
+                    archive, baseline, [], [],
+                    manifest['data_start'], manifest['stride'],
+                    manifest['silence'])
+                _append_journal_state(journal_path,
+                                       REDACT_STATE_ROLLED_BACK)
+            else:
+                _replay_rollforward(archive, journal_path, manifest)
+                expected = [
+                    Region(*entry)
+                    for entry in manifest['baseline_regions']
+                    if entry[0] not in set(manifest['removed'])
+                ]
+                _verify_redacted_state(
+                    archive, expected, manifest['removed'],
+                    manifest['mute_spans'], manifest['data_start'],
+                    manifest['stride'], manifest['silence'])
+                _append_journal_state(journal_path,
+                                       REDACT_STATE_COMMITTED)
+        except _RedactJournalCorrupt:
+            # Defensive: a truncated blob means the journal creation was
+            # interrupted before the edit phase; the WAVE is still original.
+            try:
+                os.unlink(journal_path)
+            except OSError:
+                pass
+            return None
+        except WaveError:
+            raise
+        except OSError as exc:
+            raise WaveError('recovery I/O failure: %s' % exc) from exc
+        return None
+    except WaveError:
+        raise
+    except OSError as exc:
+        raise WaveError('recovery failed: %s' % exc) from exc
+    finally:
+        lock.release()
+
+
+def _replay_rollback(archive, journal_path, manifest):
+    patches = manifest['patches']
+    expected_undo = sum(p['len'] for p in patches)
+    wave = open(archive, 'r+b')
+    journal, undo_length = _open_journal_payloads(journal_path)
+    try:
+        if undo_length != expected_undo:
+            raise _RedactJournalCorrupt('undo length mismatch')
+        first_patch = True
+        for patch in patches:
+            _copy_journal_blob(
+                journal, wave, patch['len'], patch['off'],
+                crash_after_first=first_patch,
+                crash_point='recover-original-partial')
+            first_patch = False
+        wave.flush()
+        os.fsync(wave.fileno())
+    finally:
+        journal.close()
+        wave.close()
+
+
+def _replay_rollforward(archive, journal_path, manifest):
+    patches = manifest['patches']
+    silence = manifest['silence']
+    wave = open(archive, 'r+b')
+    journal, undo_length = _open_journal_payloads(journal_path)
+    try:
+        # Skip the UNDO blob and locate the REDO frame of meta new bytes.
+        journal.seek(undo_length, os.SEEK_CUR)
+        tag, redo_length = _read_frame_header(journal)
+        if tag != b'REDO':
+            raise _RedactJournalCorrupt('missing redo frame')
+        expected_redo = sum(p['len'] for p in patches if p['t'] == 'meta')
+        if redo_length != expected_redo:
+            raise _RedactJournalCorrupt('redo length mismatch')
+        pcm_seen = False
+        for patch in patches:
+            if patch['t'] == 'pcm':
+                hook = 'recover-redact-partial' if not pcm_seen else None
+                pcm_seen = True
+                _write_silence(
+                    wave, patch['off'], patch['len'], silence,
+                    crash_after_first=hook is not None, crash_point=hook)
+            else:
+                _copy_journal_blob(journal, wave, patch['len'], patch['off'])
+        wave.flush()
+        os.fsync(wave.fileno())
+    finally:
+        journal.close()
+        wave.close()
