@@ -45,6 +45,13 @@ CAPTURE_MANIFEST = 'manifest.json'
 CAPTURE_LOCK = '.lock'
 CAPTURE_TMP_PREFIX = '.tmp-'
 CAPTURE_SNAP_PREFIX = 'snap-'
+# Protected mode: one XOR parity block plus per-block SHA-256 digests per
+# complete stripe (blocks of every channel sharing one first frame).
+CAPTURE_PROTECTED_SCHEME = 'xor-sha256-1'
+CAPTURE_PROT_PREFIX = 'prot-'
+CAPTURE_PROT_SUFFIX = '.par'
+CAPTURE_PROTECTED_MIN_CHANNELS = 2
+CAPTURE_PROTECTED_MAX_CHANNELS = 8
 
 
 class WaveError(ValueError):
@@ -563,6 +570,111 @@ def _block_span(block_index, total_frames):
     return first, last
 
 
+def _stripe_payload_bytes(block_index, total_frames, width):
+    """Payload length of one channel's block in a stripe (actual frames)."""
+    _first, last = _block_span(block_index, total_frames)
+    first = block_index * CAPTURE_BLOCK_FRAMES
+    return (last - first) * width
+
+
+def _prot_filename(block_index, generation):
+    return (f'{CAPTURE_PROT_PREFIX}s{block_index:08x}'
+            f'-g{generation:08x}{CAPTURE_PROT_SUFFIX}')
+
+
+def _capture_crash_hook(point):
+    """Test-only deterministic crash injection (inert unless env is set).
+
+    The protected acceptance worker arms ``WAVE_CUES_CAPTURE_CRASH`` and is
+    then SIGKILLed at a named commit window, exercising the same crash
+    semantics as an external ``kill -9``.
+    """
+    if os.environ.get('WAVE_CUES_CAPTURE_CRASH') == point:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def _xor_into(destination, source, length):
+    for index in range(length):
+        destination[index] ^= source[index]
+
+
+def _load_protected_stripe(directory, stripe, channels, width, total_frames,
+                           revisions, prot_rec):
+    """Verify one stripe's referenced blocks and recover at most one bad one.
+
+    ``revisions`` maps every channel to the block revision the view pins.
+    ``prot_rec`` is the protection record (``digests`` list and parity file
+    name) belonging to that exact pinned stripe generation.
+
+    Returns ``{channel: confirmed_payload_bytes}`` covering every channel.
+    A missing/truncated/equal-length-modified block is detected through its
+    SHA-256 digest; a single bad block is reconstructed with the XOR parity
+    and the result is checked against the expected digest.  Two or more bad
+    blocks, an unavailable parity, or a failed recovery raise
+    :class:`WaveError` whose message contains ``unrecoverable``.
+    """
+    length = _stripe_payload_bytes(stripe, total_frames, width)
+    blocks = {}
+    bad_channels = []
+    for channel in range(channels):
+        path = _block_path(directory, channel, stripe, revisions[channel])
+        try:
+            with open(path, 'rb') as handle:
+                data = handle.read(length)
+            if len(data) != length:
+                raise OSError('short block read')
+        except OSError:
+            bad_channels.append(channel)
+            continue
+        blocks[channel] = data
+
+    if prot_rec is None:
+        # A complete pinned stripe always carries its generation's record;
+        # without it the samples cannot be authenticated.
+        raise WaveError(
+            f'unrecoverable protected stripe block={stripe}: '
+            'protection record is missing')
+
+    digests = prot_rec['digests']
+    for channel, data in list(blocks.items()):
+        actual = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(actual, digests[channel]):
+            del blocks[channel]
+            bad_channels.append(channel)
+
+    if not bad_channels:
+        return blocks
+    if len(bad_channels) >= 2:
+        raise WaveError(
+            f'unrecoverable protected stripe block={stripe}: '
+            f'{len(bad_channels)} corrupted blocks channels={bad_channels}')
+
+    bad_channel = bad_channels[0]
+    parity_path = os.path.join(directory, prot_rec['file'])
+    try:
+        with open(parity_path, 'rb') as handle:
+            parity = handle.read(length)
+        if len(parity) != length:
+            raise OSError('short parity read')
+    except OSError as exc:
+        raise WaveError(
+            f'unrecoverable protected stripe block={stripe}: '
+            'parity block unavailable') from exc
+
+    recovered = bytearray(parity)
+    for channel, data in blocks.items():
+        _xor_into(recovered, data, length)
+    recovered_bytes = bytes(recovered)
+    if not hmac.compare_digest(
+            hashlib.sha256(recovered_bytes).hexdigest(),
+            digests[bad_channel]):
+        raise WaveError(
+            f'unrecoverable protected stripe block={stripe}: '
+            'recovered bytes fail the confirmed digest')
+    blocks[bad_channel] = recovered_bytes
+    return blocks
+
+
 def _atomic_write_bytes(path, data):
     """Write ``data`` to ``path`` via a same-directory temp file + fsync."""
     directory = os.path.dirname(path)
@@ -617,10 +729,13 @@ class CaptureSnapshot:
     are immutable (a correction always gets a new filename).
     """
 
-    def __init__(self, archive, snap_dir, pinned, regions, pin_fd):
+    def __init__(self, archive, snap_dir, pinned, regions, pin_fd,
+                 pinned_protection=None):
         self._archive = archive
         self._dir = snap_dir
         self._pinned = pinned          # (channel, block) -> revision
+        # block index (int) -> protection record pinned for this view
+        self._pinned_protection = pinned_protection or {}
         self._regions = regions
         self._pin_fd = pin_fd
         self._closed = False
@@ -657,6 +772,10 @@ class CaptureSnapshot:
             channel, block_index = absent[0]
             raise WaveError(
                 f'missing captured block channel={channel} block={block_index}')
+
+        if archive.protected:
+            return self._read_protected(
+                region, read_bytes, first_block, end_block)
 
         output = bytearray(read_bytes)
         out = memoryview(output)
@@ -701,6 +820,53 @@ class CaptureSnapshot:
                 handle.close()
         return bytes(output)
 
+    def _read_protected(self, region, read_bytes, first_block, end_block):
+        """Assemble the region from authenticated/recovered stripes.
+
+        Every needed stripe is verified against the protection generation
+        pinned when this snapshot opened; a single damaged referenced block
+        is reconstructed from the stripe parity.  This path is read-only.
+        """
+        archive = self._archive
+        channels = archive.channels
+        width = archive._width
+        output = bytearray(read_bytes)
+        out = memoryview(output)
+        region_end = region.first_frame + region.frame_count
+        stride = channels * width
+
+        for block_index in range(first_block, end_block + 1):
+            revisions = {
+                channel: self._pinned[(channel, block_index)]
+                for channel in range(channels)
+            }
+            prot_rec = self._pinned_protection.get(block_index)
+            stripe_bytes = _load_protected_stripe(
+                archive.directory, block_index, channels, width,
+                archive.total_frames, revisions, prot_rec)
+
+            block_first, block_last = _block_span(
+                block_index, archive.total_frames)
+            lo = max(region.first_frame, block_first)
+            hi = min(region_end, block_last)
+            frame_span = hi - lo
+            first_out_frame = lo - region.first_frame
+            block_offset = (lo - block_first) * width
+            for channel in range(channels):
+                source = stripe_bytes[channel]
+                length = frame_span * width
+                chunk = source[block_offset:block_offset + length]
+                start = (first_out_frame * channels + channel) * width
+                if channels == 1:
+                    out[start:start + length] = chunk
+                else:
+                    src = memoryview(chunk)
+                    for frame in range(frame_span):
+                        position = start + frame * stride
+                        out[position:position + width] = \
+                            src[frame * width:(frame + 1) * width]
+        return bytes(output)
+
     def close(self):
         if self._closed:
             return
@@ -733,6 +899,9 @@ class CaptureArchive:
         self.sample_rate = manifest['rate']
         self.total_frames = manifest['total_frames']
         self._width = self.bits // 8
+        self.protected = bool(manifest.get('protected'))
+        self._protection = manifest.get('protection') or {
+            'scheme': CAPTURE_PROTECTED_SCHEME, 'stripes': {}}
         self._blocks = {
             (entry['channel'], entry['block']): entry
             for entry in manifest['blocks']
@@ -746,7 +915,8 @@ class CaptureArchive:
     # ------------------------------------------------------------- lifecycle
 
     @classmethod
-    def create(cls, directory, channels, bits, rate, total_frames, regions):
+    def create(cls, directory, channels, bits, rate, total_frames, regions,
+               protected=False):
         directory = os.path.abspath(directory)
         if not os.path.isdir(directory):
             raise WaveError('capture directory does not exist')
@@ -757,8 +927,13 @@ class CaptureArchive:
         bits = _coerce_int(bits, 'bits')
         rate = _coerce_int(rate, 'rate')
         total_frames = _coerce_int(total_frames, 'total_frames')
+        protected = bool(protected)
         if not 1 <= channels <= 8:
             raise WaveError('channels must be between 1 and 8')
+        if protected and not (CAPTURE_PROTECTED_MIN_CHANNELS <= channels
+                              <= CAPTURE_PROTECTED_MAX_CHANNELS):
+            raise WaveError(
+                'protected capture mode requires 2 to 8 channels')
         if bits not in (8, 16, 24, 32):
             raise WaveError('bits must be 8, 16, 24 or 32')
         if rate < 1:
@@ -779,6 +954,12 @@ class CaptureArchive:
             'blocks': [],
             'regions': cls._validate_regions(regions, total_frames),
         }
+        if protected:
+            manifest['protected'] = True
+            manifest['protection'] = {
+                'scheme': CAPTURE_PROTECTED_SCHEME,
+                'stripes': {},
+            }
         lock = _DirectoryLock(directory, shared=False)
         try:
             cls._write_manifest(directory, manifest)
@@ -792,11 +973,7 @@ class CaptureArchive:
         manifest_path = os.path.join(directory, CAPTURE_MANIFEST)
         if not os.path.isfile(manifest_path):
             raise WaveError('not a capture archive')
-        try:
-            with open(manifest_path, 'rb') as handle:
-                manifest = json.loads(handle.read().decode('utf-8'))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise WaveError('invalid capture manifest') from exc
+        manifest = cls._read_manifest_file(directory)
         cls._check_manifest(manifest)
 
         archive = cls(directory, manifest)
@@ -806,6 +983,18 @@ class CaptureArchive:
         finally:
             lock.release()
         return archive
+
+    @staticmethod
+    def _read_manifest_file(directory):
+        manifest_path = os.path.join(directory, CAPTURE_MANIFEST)
+        try:
+            with open(manifest_path, 'rb') as handle:
+                manifest = json.loads(handle.read().decode('utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise WaveError('invalid capture manifest') from exc
+        if not isinstance(manifest, dict):
+            raise WaveError('invalid capture manifest')
+        return manifest
 
     @staticmethod
     def _check_manifest(manifest):
@@ -858,6 +1047,49 @@ class CaptureArchive:
                 raise WaveError('invalid capture manifest')
             seen.add(key)
         CaptureArchive._validate_regions(regions, total_frames)
+        protected = manifest.get('protected', False)
+        if not isinstance(protected, bool):
+            raise WaveError('invalid capture manifest')
+        if protected:
+            if not (CAPTURE_PROTECTED_MIN_CHANNELS <= channels
+                    <= CAPTURE_PROTECTED_MAX_CHANNELS):
+                raise WaveError('invalid protected capture manifest')
+            protection = manifest.get('protection')
+            if not isinstance(protection, dict) \
+                    or protection.get('scheme') != CAPTURE_PROTECTED_SCHEME \
+                    or not isinstance(protection.get('stripes'), dict):
+                raise WaveError('invalid protection manifest')
+            for key, record in protection['stripes'].items():
+                try:
+                    stripe = int(key)
+                except (TypeError, ValueError) as exc:
+                    raise WaveError('invalid protection stripe key') from exc
+                if isinstance(stripe, bool) or stripe < 0 \
+                        or not isinstance(record, dict):
+                    raise WaveError('invalid protection record')
+                filename = record.get('file')
+                digests = record.get('digests')
+                generation = record.get('gen')
+                parity_bytes = record.get('bytes')
+                if not isinstance(filename, str) or '/' in filename \
+                        or os.path.basename(filename) != filename \
+                        or not filename.startswith(CAPTURE_PROT_PREFIX) \
+                        or not filename.endswith(CAPTURE_PROT_SUFFIX):
+                    raise WaveError('invalid protection file name')
+                if isinstance(generation, bool) or not isinstance(generation, int) \
+                        or generation < 1:
+                    raise WaveError('invalid protection generation')
+                if isinstance(parity_bytes, bool) or not isinstance(parity_bytes, int) \
+                        or parity_bytes < 0:
+                    raise WaveError('invalid protection byte count')
+                if not isinstance(digests, list) \
+                        or len(digests) != channels \
+                        or any(not isinstance(digest, str)
+                               or len(digest) != 64
+                               or any(ch not in '0123456789abcdef'
+                                      for ch in digest)
+                               for digest in digests):
+                    raise WaveError('invalid protection digests')
 
     @staticmethod
     def _validate_regions(regions, total_frames):
@@ -920,11 +1152,16 @@ class CaptureArchive:
 
         A reader may open while a writer is mid-batch, so this never unlinks
         payload or temp files: only dead snapshot directories (whose flock is
-        provably released) are reclaimed, and manifest entries whose payload
-        vanished are trimmed.  The exclusive-locked commit path owns all data
-        file garbage collection.
+        provably released) are reclaimed.  In default mode manifest entries
+        whose payload vanished are trimmed.  In protected mode a missing,
+        truncated or equal-length-modified payload is a stripe fault handled
+        by verification/recovery, so committed coordinates are never dropped
+        here.  The exclusive-locked commit path owns all data file garbage
+        collection.
         """
         self._reap_dead_snapshots_locked()
+        if self.protected:
+            return
         survivors = []
         for entry in self._manifest['blocks']:
             path = _block_path(self.directory, entry['channel'],
@@ -998,7 +1235,11 @@ class CaptureArchive:
                         raise WaveError(
                             'first revision of a block must be 1')
                 elif revision == current['revision']:
-                    if pcm != self._read_committed_bytes(coord, current):
+                    # In protected mode the committed file may itself be the
+                    # damaged copy; phase 2 compares against the verified or
+                    # parity-recovered confirmed bytes.
+                    if not self.protected and pcm != \
+                            self._read_committed_bytes(coord, current):
                         raise WaveError(
                             'conflicting content for the current revision')
                 elif revision != current['revision'] + 1:
@@ -1022,66 +1263,9 @@ class CaptureArchive:
         # Phase 2: the exclusive lock guards only the short rename + commit.
         lock = _DirectoryLock(self.directory, shared=False)
         try:
-            results = []
-            new_entries = []
-            for coord, revision, pcm, tmp_path in prepared:
-                current = self._blocks.get(coord)
-                if current is None:
-                    if revision != 1:
-                        raise WaveError(
-                            'first revision of a block must be 1')
-                elif revision == current['revision']:
-                    if pcm != self._read_committed_bytes(coord, current):
-                        raise WaveError(
-                            'conflicting content for the current revision')
-                elif revision != current['revision'] + 1:
-                    raise WaveError(
-                        'correction revision must be current + 1')
-                if current is not None and revision == current['revision']:
-                    results.append('duplicate')
-                else:
-                    results.append(STATUS_OK)
-                    final_path = _block_path(
-                        self.directory, coord[0], coord[1], revision)
-                    os.replace(tmp_path, final_path)
-                    staged.remove(tmp_path)
-                    new_entries.append({
-                        'channel': coord[0],
-                        'block': coord[1],
-                        'revision': revision,
-                        'bytes': len(pcm),
-                    })
-
-            # Publish renamed payloads durably before the manifest points at
-            # them; _atomic_write_bytes fsyncs the directory on commit too.
-            if new_entries:
-                dir_fd = os.open(self.directory, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            new_manifest = json.loads(json.dumps(self._manifest))
-            positions = {
-                (entry['channel'], entry['block']): index
-                for index, entry in enumerate(new_manifest['blocks'])
-            }
-            for entry in new_entries:
-                key = (entry['channel'], entry['block'])
-                position = positions.get(key)
-                if position is None:
-                    positions[key] = len(new_manifest['blocks'])
-                    new_manifest['blocks'].append(entry)
-                else:
-                    new_manifest['blocks'][position] = entry
-            # Single publication point: the manifest replace is the commit.
-            self._write_manifest(self.directory, new_manifest)
-            self._manifest = new_manifest
-            self._blocks = {
-                (entry['channel'], entry['block']): entry
-                for entry in new_manifest['blocks']
-            }
-            self._garbage_collect_locked()
-            return tuple(results)
+            if self.protected:
+                return self._commit_protected_locked(prepared, staged)
+            return self._commit_default_locked(prepared, staged)
         except BaseException:
             # Un-renamed temp payloads are discarded; any already renamed file
             # is unreferenced by the unchanged manifest and is reclaimed by the
@@ -1090,6 +1274,274 @@ class CaptureArchive:
             raise
         finally:
             lock.release()
+
+    def _commit_default_locked(self, prepared, staged):
+        results = []
+        new_entries = []
+        for coord, revision, pcm, tmp_path in prepared:
+            current = self._blocks.get(coord)
+            if current is None:
+                if revision != 1:
+                    raise WaveError(
+                        'first revision of a block must be 1')
+            elif revision == current['revision']:
+                if pcm != self._read_committed_bytes(coord, current):
+                    raise WaveError(
+                        'conflicting content for the current revision')
+            elif revision != current['revision'] + 1:
+                raise WaveError(
+                    'correction revision must be current + 1')
+            if current is not None and revision == current['revision']:
+                results.append('duplicate')
+            else:
+                results.append(STATUS_OK)
+                final_path = _block_path(
+                    self.directory, coord[0], coord[1], revision)
+                os.replace(tmp_path, final_path)
+                staged.remove(tmp_path)
+                new_entries.append({
+                    'channel': coord[0],
+                    'block': coord[1],
+                    'revision': revision,
+                    'bytes': len(pcm),
+                })
+
+        # Publish renamed payloads durably before the manifest points at
+        # them; _atomic_write_bytes fsyncs the directory on commit too.
+        if new_entries:
+            dir_fd = os.open(self.directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        new_manifest = json.loads(json.dumps(self._manifest))
+        positions = {
+            (entry['channel'], entry['block']): index
+            for index, entry in enumerate(new_manifest['blocks'])
+        }
+        for entry in new_entries:
+            key = (entry['channel'], entry['block'])
+            position = positions.get(key)
+            if position is None:
+                positions[key] = len(new_manifest['blocks'])
+                new_manifest['blocks'].append(entry)
+            else:
+                new_manifest['blocks'][position] = entry
+        # Single publication point: the manifest replace is the commit.
+        self._write_manifest(self.directory, new_manifest)
+        self._manifest = new_manifest
+        self._blocks = {
+            (entry['channel'], entry['block']): entry
+            for entry in new_manifest['blocks']
+        }
+        self._garbage_collect_locked()
+        return tuple(results)
+
+    def _resolve_current_stripe(self, stripe):
+        """Verify/recover the current committed state of one stripe.
+
+        Returns the confirmed ``{channel: bytes}`` for a complete protected
+        stripe (a single damaged block is reconstructed), or ``None`` when
+        the stripe is still incomplete and has no protection record yet.
+        Raises :class:`WaveError` containing ``unrecoverable`` when committed
+        samples cannot be authenticated or recovered.
+        """
+        revisions = {}
+        for channel in range(self.channels):
+            entry = self._blocks.get((channel, stripe))
+            if entry is None:
+                return None
+            revisions[channel] = entry['revision']
+        record = self._protection.get('stripes', {}).get(str(stripe))
+        if record is None:
+            raise WaveError(
+                f'unrecoverable protected stripe block={stripe}: '
+                'protection record is missing')
+        return _load_protected_stripe(
+            self.directory, stripe, self.channels, self._width,
+            self.total_frames, revisions, record)
+
+    def _commit_protected_locked(self, prepared, staged):
+        """Atomic batch commit with per-stripe redundancy maintenance.
+
+        All revision/duplicate/conflict checks and every stripe verification
+        run before any payload rename, so a rejected batch changes nothing.
+        New parity records are fully published before the manifest replace
+        that is the single commit point; a kill at any earlier window leaves
+        the previous committed batch fully readable by the same rules.
+        """
+        results = []
+        touched_stripes = sorted({coord[1]
+                                  for coord, _r, _p, _t in prepared})
+
+        # Preflight the current state of every touched stripe.  A stripe
+        # with two unverifiable blocks rejects the whole batch here.
+        resolved = {
+            stripe: self._resolve_current_stripe(stripe)
+            for stripe in touched_stripes
+        }
+
+        decisions = []
+        for coord, revision, pcm, tmp_path in prepared:
+            current = self._blocks.get(coord)
+            if current is None:
+                if revision != 1:
+                    raise WaveError(
+                        'first revision of a block must be 1')
+                outcome = STATUS_OK
+            elif revision == current['revision']:
+                stripe_payloads = resolved[coord[1]]
+                if stripe_payloads is not None:
+                    confirmed = stripe_payloads[coord[0]]
+                else:
+                    # Stripe not yet protected (still incomplete): judge the
+                    # retransmission against the committed file as usual.
+                    confirmed = self._read_committed_bytes(coord, current)
+                if pcm != confirmed:
+                    raise WaveError(
+                        'conflicting content for the current revision')
+                outcome = 'duplicate'
+            elif revision != current['revision'] + 1:
+                raise WaveError(
+                    'correction revision must be current + 1')
+            else:
+                outcome = STATUS_OK
+            decisions.append((coord, revision, pcm, tmp_path, outcome))
+            results.append(outcome)
+
+        # Publish the new/corrected block payloads under their final names.
+        new_entries = []
+        batch_payloads = {}
+        for coord, revision, pcm, tmp_path, outcome in decisions:
+            if outcome == 'duplicate':
+                continue
+            final_path = _block_path(
+                self.directory, coord[0], coord[1], revision)
+            os.replace(tmp_path, final_path)
+            staged.remove(tmp_path)
+            new_entries.append({
+                'channel': coord[0],
+                'block': coord[1],
+                'revision': revision,
+                'bytes': len(pcm),
+            })
+            batch_payloads.setdefault(coord[1], {})[coord[0]] = pcm
+        if new_entries:
+            dir_fd = os.open(self.directory, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+
+        new_manifest = json.loads(json.dumps(self._manifest))
+        positions = {
+            (entry['channel'], entry['block']): index
+            for index, entry in enumerate(new_manifest['blocks'])
+        }
+        for entry in new_entries:
+            key = (entry['channel'], entry['block'])
+            position = positions.get(key)
+            if position is None:
+                positions[key] = len(new_manifest['blocks'])
+                new_manifest['blocks'].append(entry)
+            else:
+                new_manifest['blocks'][position] = entry
+
+        protection = new_manifest.setdefault(
+            'protection',
+            {'scheme': CAPTURE_PROTECTED_SCHEME, 'stripes': {}})
+        stripes_map = protection.setdefault('stripes', {})
+
+        # Rebuild redundancy for every touched stripe that is complete in
+        # the post-commit state.  Protection is generated only from confirmed
+        # bytes: batch payloads are the legal new samples, untouched channels
+        # come from verified/recovered current stripe state.  Parity payloads
+        # are staged like block payloads and all renamed with a single
+        # directory fsync, so a commit costs one directory sync per batch
+        # rather than one per protection file.
+        prot_publishes = []
+        prot_temps = []
+        try:
+            for stripe in touched_stripes:
+                post_revisions = {
+                    entry['channel']: entry['revision']
+                    for entry in new_manifest['blocks']
+                    if entry['block'] == stripe
+                }
+                if len(post_revisions) != self.channels:
+                    continue  # stripe still incomplete: no parity yet
+                length = _stripe_payload_bytes(
+                    stripe, self.total_frames, self._width)
+                payloads = {}
+                updates = batch_payloads.get(stripe, {})
+                current_payloads = resolved[stripe]
+                for channel in range(self.channels):
+                    if channel in updates:
+                        payloads[channel] = updates[channel]
+                    elif current_payloads is not None:
+                        payloads[channel] = current_payloads[channel]
+                    else:
+                        entry = self._blocks[(channel, stripe)]
+                        payloads[channel] = self._read_committed_bytes(
+                            (channel, stripe), entry)
+                    if len(payloads[channel]) != length:
+                        raise WaveError(
+                            f'protected stripe block={stripe} payload geometry')
+
+                digests = [
+                    hashlib.sha256(payloads[channel]).hexdigest()
+                    for channel in range(self.channels)
+                ]
+                parity = bytearray(length)
+                for channel in range(self.channels):
+                    _xor_into(parity, payloads[channel], length)
+
+                old_record = stripes_map.get(str(stripe))
+                generation = (old_record['gen'] + 1) if old_record else 1
+                prot_name = _prot_filename(stripe, generation)
+                prot_tmp = _stage_bytes(self.directory, bytes(parity))
+                prot_temps.append(prot_tmp)
+                prot_publishes.append((
+                    prot_tmp,
+                    os.path.join(self.directory, prot_name),
+                    str(stripe),
+                    {
+                        'file': prot_name,
+                        'gen': generation,
+                        'bytes': length,
+                        'digests': digests,
+                    },
+                ))
+
+            for prot_tmp, prot_final, _key, _record in prot_publishes:
+                os.replace(prot_tmp, prot_final)
+                prot_temps.remove(prot_tmp)
+            if prot_publishes:
+                _fsync_directory(self.directory)
+            # Test-only crash window: all new block and protection files are
+            # on disk and durable, but the manifest replace has not happened.
+            _capture_crash_hook('before-manifest')
+            for _tmp, _final, key, record in prot_publishes:
+                stripes_map[key] = record
+        except BaseException:
+            for prot_tmp in prot_temps:
+                try:
+                    os.unlink(prot_tmp)
+                except FileNotFoundError:
+                    pass
+            raise
+
+        # Single publication point: the manifest replace commits the batch
+        # together with all new protection records it references.
+        self._write_manifest(self.directory, new_manifest)
+        self._manifest = new_manifest
+        self._protection = new_manifest['protection']
+        self._blocks = {
+            (entry['channel'], entry['block']): entry
+            for entry in new_manifest['blocks']
+        }
+        self._garbage_collect_locked()
+        return tuple(results)
 
     @staticmethod
     def _discard_staged(staged):
@@ -1113,6 +1565,19 @@ class CaptureArchive:
     def snapshot(self):
         lock = _DirectoryLock(self.directory, shared=True)
         try:
+            # Pin the latest committed state at THIS view's open instant.
+            # The shared directory lock excludes a writer's exclusive commit
+            # (and its garbage collection) for the whole registration, so
+            # every block/protection record the pin names is still present
+            # when the pin flock below is taken.  Reading the manifest afresh
+            # (instead of the archive object's open-time cache) also lets a
+            # long-lived reader process open views after the writer advanced.
+            manifest = self._read_manifest_file(self.directory)
+            manifest_blocks = manifest['blocks']
+            manifest_protection = manifest.get('protection') or {
+                'stripes': {}}
+            manifest_protected = bool(manifest.get('protected'))
+
             serial = 1
             while True:
                 snap_dir = os.path.join(
@@ -1123,14 +1588,29 @@ class CaptureArchive:
                 except FileExistsError:
                     serial += 1
             pinned = {
-                coord: entry['revision']
-                for coord, entry in self._blocks.items()
+                (entry['channel'], entry['block']): entry['revision']
+                for entry in manifest_blocks
             }
             pin_path = os.path.join(snap_dir, 'pin.json')
             payload = {
                 f'{channel}/{block_index}': revision
                 for (channel, block_index), revision in sorted(pinned.items())
             }
+            pinned_protection = {}
+            if manifest_protected:
+                # Freeze the protection generation of every complete stripe
+                # as of this view, so later corrections cannot change what the
+                # snapshot can authenticate or recover.
+                stripe_records = manifest_protection.get('stripes', {})
+                payload['protection'] = {
+                    str(stripe): dict(record)
+                    for stripe, record in sorted(stripe_records.items(),
+                                                 key=lambda item: int(item[0]))
+                }
+                pinned_protection = {
+                    int(stripe): record
+                    for stripe, record in payload['protection'].items()
+                }
             _atomic_write_bytes(
                 pin_path,
                 (json.dumps(payload, separators=(',', ':')) + '\n')
@@ -1146,7 +1626,8 @@ class CaptureArchive:
                 raise
             try:
                 return CaptureSnapshot(self, snap_dir, pinned,
-                                       self._regions, pin_fd)
+                                       self._regions, pin_fd,
+                                       pinned_protection=pinned_protection)
             except BaseException:
                 os.close(pin_fd)
                 shutil.rmtree(snap_dir, ignore_errors=True)
@@ -1181,8 +1662,14 @@ class CaptureArchive:
         self._live_pins_locked()  # the helper reaps dead snapshots as it goes
 
     def _live_pins_locked(self):
-        """Return pinned ``(channel, block, revision)`` triples of live snaps."""
+        """Return pinned block triples and protection file names of live snaps.
+
+        Returns ``(pinned_revisions, pinned_protection_files)`` where the
+        first set holds ``(channel, block, revision)`` triples and the second
+        holds the basenames of protection records pinned by live snapshots.
+        """
         pinned_revisions = set()
+        pinned_protection_files = set()
         for name in sorted(os.listdir(self.directory)):
             snap_dir = os.path.join(self.directory, name)
             if not (name.startswith(CAPTURE_SNAP_PREFIX)
@@ -1204,20 +1691,27 @@ class CaptureArchive:
                 try:
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    for key, revision in raw.items():
+                    for key, value in raw.items():
+                        if key == 'protection' and isinstance(value, dict):
+                            for record in value.values():
+                                if isinstance(record, dict) \
+                                        and isinstance(record.get('file'), str):
+                                    pinned_protection_files.add(
+                                        record['file'])
+                            continue
                         try:
                             channel_text, block_text = key.split('/')
                             pinned_revisions.add(
                                 (int(channel_text), int(block_text),
-                                 int(revision)))
-                        except (ValueError, AttributeError):
+                                 int(value)))
+                        except (ValueError, AttributeError, TypeError):
                             continue
                 else:
                     fcntl.flock(probe, fcntl.LOCK_UN)
                     shutil.rmtree(snap_dir, ignore_errors=True)
             finally:
                 os.close(probe)
-        return pinned_revisions
+        return pinned_revisions, pinned_protection_files
 
     def _garbage_collect_locked(self):
         """Reclaim staging temp files and block files nobody can still read.
@@ -1237,7 +1731,7 @@ class CaptureArchive:
                         os.unlink(path)
                 except FileNotFoundError:
                     pass
-        pinned_revisions = self._live_pins_locked()
+        pinned_revisions, pinned_protection_files = self._live_pins_locked()
         current = {
             (entry['channel'], entry['block']): entry['revision']
             for entry in self._manifest['blocks']
@@ -1255,6 +1749,26 @@ class CaptureArchive:
                     os.unlink(os.path.join(self.directory, name))
                 except FileNotFoundError:
                     pass
+
+        # Protection parity records: keep the generation referenced by the
+        # current manifest or by any live snapshot pin; reclaim older
+        # generations and orphaned records from killed commits.
+        current_protection_files = {
+            record.get('file')
+            for record in self._protection.get('stripes', {}).values()
+            if isinstance(record, dict) and isinstance(record.get('file'), str)
+        }
+        for name in os.listdir(self.directory):
+            if not (name.startswith(CAPTURE_PROT_PREFIX)
+                    and name.endswith(CAPTURE_PROT_SUFFIX)):
+                continue
+            if name in current_protection_files \
+                    or name in pinned_protection_files:
+                continue
+            try:
+                os.unlink(os.path.join(self.directory, name))
+            except FileNotFoundError:
+                pass
 
 
 # ====================================================================== Redaction
