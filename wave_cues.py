@@ -1,7 +1,9 @@
 """Seek to labeled sample regions in a RIFF/WAVE PCM recording."""
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import hmac
+import json
 import os
 import shutil
 import struct
@@ -14,6 +16,18 @@ SEGMENT_FRAMES = 4096
 DIGEST_SIZE = 32
 STATUS_OK = 'ok'
 STATUS_DAMAGED = 'damaged'
+
+# CaptureArchive limits.
+CAPTURE_MAX_PCM = 64 * 1024 * 1024
+CAPTURE_MAX_REGIONS = 64
+CAPTURE_MAX_LABEL_BYTES = 64
+CAPTURE_MAX_BLOCKS_PER_BATCH = 32
+CAPTURE_MAX_REVISION = (1 << 31) - 1
+CAPTURE_BLOCK_FRAMES = 4096
+CAPTURE_MANIFEST = 'manifest.json'
+CAPTURE_LOCK = '.lock'
+CAPTURE_TMP_PREFIX = '.tmp-'
+CAPTURE_SNAP_PREFIX = 'snap-'
 
 
 class WaveError(ValueError):
@@ -456,3 +470,768 @@ class WaveCues:
             output.write(cue_chunk)
             output.flush()
             os.fsync(output.fileno())
+
+
+
+
+# ====================================================================== Capture
+
+class _DirectoryLock:
+    """An flock held for the lifetime of this object.
+
+    Writers take an exclusive lock; snapshot registration/release take a
+    shared lock.  flock locks are tied to the open file description, so a
+    hard process exit releases them automatically.
+    """
+
+    def __init__(self, directory, shared):
+        self._fd = os.open(os.path.join(directory, CAPTURE_LOCK),
+                           os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        except OSError:
+            os.close(self._fd)
+            raise
+
+    def release(self):
+        if self._fd >= 0:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+
+
+def _coerce_int(value, what):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise WaveError(f'{what} must be an integer')
+    return value
+
+
+def _block_filename(channel, block_index, revision):
+    return f'b{channel:02d}-{block_index:08x}-r{revision:08x}.pcm'
+
+
+def _block_path(directory, channel, block_index, revision):
+    return os.path.join(directory,
+                        _block_filename(channel, block_index, revision))
+
+
+def _parse_block_filename(name):
+    parts = name.split('-')
+    if len(parts) != 3 or not parts[0].startswith('b') \
+            or not parts[2].startswith('r') or not name.endswith('.pcm'):
+        return None
+    try:
+        channel = int(parts[0][1:], 10)
+        block_index = int(parts[1], 16)
+        revision = int(parts[2][1:-4], 16)
+    except ValueError:
+        return None
+    return channel, block_index, revision
+
+
+def _block_span(block_index, total_frames):
+    first = block_index * CAPTURE_BLOCK_FRAMES
+    last = min(first + CAPTURE_BLOCK_FRAMES, total_frames)
+    return first, last
+
+
+def _atomic_write_bytes(path, data):
+    """Write ``data`` to ``path`` via a same-directory temp file + fsync."""
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=CAPTURE_TMP_PREFIX, dir=directory)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _stage_bytes(directory, data):
+    """Stage ``data`` in a uniquely named temp file; return its path.
+
+    The file carries no committed block name, so readers ignore it and
+    garbage collection can reclaim it safely once the exclusive lock shows
+    no writer is actively staging.
+    """
+    fd, tmp = tempfile.mkstemp(prefix=CAPTURE_TMP_PREFIX, dir=directory)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    return tmp
+
+
+class CaptureSnapshot:
+    """Fixed read view of a :class:`CaptureArchive`.
+
+    The snapshot pins the revisions present when it opened and keeps an
+    flock on its pin file for liveness; garbage collection never removes
+    a pinned block file.  Reads need no lock because published block files
+    are immutable (a correction always gets a new filename).
+    """
+
+    def __init__(self, archive, snap_dir, pinned, regions, pin_fd):
+        self._archive = archive
+        self._dir = snap_dir
+        self._pinned = pinned          # (channel, block) -> revision
+        self._regions = regions
+        self._pin_fd = pin_fd
+        self._closed = False
+
+    @property
+    def regions(self):
+        return self._regions
+
+    def read(self, cue):
+        if self._closed:
+            raise WaveError('snapshot is closed')
+        region = next((r for r in self._regions if r.cue == cue), None)
+        if region is None:
+            raise WaveError('unknown cue')
+        if region.frame_count == 0:
+            return b''
+        archive = self._archive
+        channels = archive.channels
+        width = archive.bits // 8
+        read_bytes = region.frame_count * channels * width
+        if read_bytes > MAX_READ:
+            raise WaveError('region exceeds read budget')
+
+        first_block = region.first_frame // CAPTURE_BLOCK_FRAMES
+        end_block = (region.first_frame + region.frame_count - 1) \
+            // CAPTURE_BLOCK_FRAMES
+        needed = {
+            (channel, block_index)
+            for channel in range(channels)
+            for block_index in range(first_block, end_block + 1)
+        }
+        absent = sorted(needed - self._pinned.keys())
+        if absent:
+            channel, block_index = absent[0]
+            raise WaveError(
+                f'missing captured block channel={channel} block={block_index}')
+
+        output = bytearray(read_bytes)
+        out = memoryview(output)
+        region_end = region.first_frame + region.frame_count
+        stride = channels * width
+        handles = {}
+        try:
+            # One contiguous read per (channel, block) the region overlaps.
+            for block_index in range(first_block, end_block + 1):
+                block_first, block_last = _block_span(
+                    block_index, archive.total_frames)
+                lo = max(region.first_frame, block_first)
+                hi = min(region_end, block_last)
+                frame_span = hi - lo
+                first_out_frame = lo - region.first_frame
+                for channel in range(channels):
+                    revision = self._pinned[(channel, block_index)]
+                    handle = handles.get((channel, block_index))
+                    if handle is None:
+                        handle = open(_block_path(
+                            archive.directory, channel,
+                            block_index, revision), 'rb')
+                        handles[(channel, block_index)] = handle
+                    length = frame_span * width
+                    handle.seek((lo - block_first) * width)
+                    chunk = handle.read(length)
+                    if len(chunk) != length:
+                        raise WaveError(
+                            f'missing captured block channel={channel} '
+                            f'block={block_index}')
+                    start = (first_out_frame * channels + channel) * width
+                    if channels == 1:
+                        out[start:start + length] = chunk
+                    else:
+                        src = memoryview(chunk)
+                        for frame in range(frame_span):
+                            position = start + frame * stride
+                            out[position:position + width] = \
+                                src[frame * width:(frame + 1) * width]
+        finally:
+            for handle in handles.values():
+                handle.close()
+        return bytes(output)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        # Coordinate with a concurrent garbage collector: it waits for the
+        # directory lock, and we hold the shared lock until the pin is gone.
+        lock = _DirectoryLock(self._archive.directory, shared=True)
+        try:
+            os.close(self._pin_fd)
+            self._pin_fd = -1
+            shutil.rmtree(self._dir, ignore_errors=True)
+        finally:
+            lock.release()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+
+class CaptureArchive:
+    """Crash-safe per-channel capture store with fixed revisioned snapshots."""
+
+    def __init__(self, directory, manifest):
+        self.directory = os.path.abspath(directory)
+        self._manifest = manifest
+        self.channels = manifest['channels']
+        self.bits = manifest['bits']
+        self.sample_rate = manifest['rate']
+        self.total_frames = manifest['total_frames']
+        self._width = self.bits // 8
+        self._blocks = {
+            (entry['channel'], entry['block']): entry
+            for entry in manifest['blocks']
+        }
+        self._regions = tuple(
+            Region(entry['cue'], entry['first_frame'],
+                   entry['frame_count'], entry['label'])
+            for entry in manifest['regions']
+        )
+
+    # ------------------------------------------------------------- lifecycle
+
+    @classmethod
+    def create(cls, directory, channels, bits, rate, total_frames, regions):
+        directory = os.path.abspath(directory)
+        if not os.path.isdir(directory):
+            raise WaveError('capture directory does not exist')
+        if os.listdir(directory):
+            raise WaveError('capture directory must be empty')
+
+        channels = _coerce_int(channels, 'channels')
+        bits = _coerce_int(bits, 'bits')
+        rate = _coerce_int(rate, 'rate')
+        total_frames = _coerce_int(total_frames, 'total_frames')
+        if not 1 <= channels <= 8:
+            raise WaveError('channels must be between 1 and 8')
+        if bits not in (8, 16, 24, 32):
+            raise WaveError('bits must be 8, 16, 24 or 32')
+        if rate < 1:
+            raise WaveError('rate must be positive')
+        if total_frames < 0:
+            raise WaveError('total_frames must be non-negative')
+        if total_frames * channels * (bits // 8) > CAPTURE_MAX_PCM:
+            raise WaveError('interleaved PCM exceeds 64 MiB')
+
+        manifest = {
+            'format': 'wave-cues-capture',
+            'version': 1,
+            'channels': channels,
+            'bits': bits,
+            'rate': rate,
+            'total_frames': total_frames,
+            'block_frames': CAPTURE_BLOCK_FRAMES,
+            'blocks': [],
+            'regions': cls._validate_regions(regions, total_frames),
+        }
+        lock = _DirectoryLock(directory, shared=False)
+        try:
+            cls._write_manifest(directory, manifest)
+        finally:
+            lock.release()
+        return cls(directory, manifest)
+
+    @classmethod
+    def open(cls, directory):
+        directory = os.path.abspath(directory)
+        manifest_path = os.path.join(directory, CAPTURE_MANIFEST)
+        if not os.path.isfile(manifest_path):
+            raise WaveError('not a capture archive')
+        try:
+            with open(manifest_path, 'rb') as handle:
+                manifest = json.loads(handle.read().decode('utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise WaveError('invalid capture manifest') from exc
+        cls._check_manifest(manifest)
+
+        archive = cls(directory, manifest)
+        lock = _DirectoryLock(directory, shared=False)
+        try:
+            archive._reconcile_after_open()
+        finally:
+            lock.release()
+        return archive
+
+    @staticmethod
+    def _check_manifest(manifest):
+        if not isinstance(manifest, dict):
+            raise WaveError('invalid capture manifest')
+        try:
+            if manifest.get('format') != 'wave-cues-capture' \
+                    or manifest.get('version') != 1:
+                raise WaveError('invalid capture manifest')
+            channels = manifest['channels']
+            bits = manifest['bits']
+            rate = manifest['rate']
+            total_frames = manifest['total_frames']
+            block_frames = manifest['block_frames']
+            blocks = manifest['blocks']
+            regions = manifest['regions']
+        except (KeyError, TypeError) as exc:
+            raise WaveError('invalid capture manifest') from exc
+        if isinstance(channels, bool) or not isinstance(channels, int) \
+                or not 1 <= channels <= 8:
+            raise WaveError('invalid capture manifest')
+        if bits not in (8, 16, 24, 32):
+            raise WaveError('invalid capture manifest')
+        if isinstance(rate, bool) or not isinstance(rate, int) or rate < 1:
+            raise WaveError('invalid capture manifest')
+        if isinstance(total_frames, bool) or not isinstance(total_frames, int) \
+                or total_frames < 0:
+            raise WaveError('invalid capture manifest')
+        if block_frames != CAPTURE_BLOCK_FRAMES \
+                or not isinstance(blocks, list) \
+                or not isinstance(regions, list):
+            raise WaveError('invalid capture manifest')
+        seen = set()
+        for entry in blocks:
+            if not isinstance(entry, dict):
+                raise WaveError('invalid capture manifest')
+            try:
+                key = (entry['channel'], entry['block'])
+                revision = entry['revision']
+                size = entry['bytes']
+            except KeyError as exc:
+                raise WaveError('invalid capture manifest') from exc
+            if key in seen or not (0 <= key[0] < channels) \
+                    or isinstance(key[1], bool) or key[1] < 0:
+                raise WaveError('invalid capture manifest')
+            if isinstance(revision, bool) or not isinstance(revision, int) \
+                    or not 1 <= revision <= CAPTURE_MAX_REVISION:
+                raise WaveError('invalid capture manifest')
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise WaveError('invalid capture manifest')
+            seen.add(key)
+        CaptureArchive._validate_regions(regions, total_frames)
+
+    @staticmethod
+    def _validate_regions(regions, total_frames):
+        if isinstance(regions, (str, bytes)):
+            raise WaveError('regions must be a sequence of Region values')
+        try:
+            region_list = list(regions)
+        except TypeError as exc:
+            raise WaveError('regions must be a sequence of Region values') from exc
+        if len(region_list) > CAPTURE_MAX_REGIONS:
+            raise WaveError('at most 64 regions are supported')
+        records = []
+        seen_cues = set()
+        for item in region_list:
+            if isinstance(item, Region):
+                cue, first_frame, frame_count, label = (
+                    item.cue, item.first_frame, item.frame_count, item.label)
+            elif isinstance(item, dict):
+                try:
+                    cue = item['cue']
+                    first_frame = item['first_frame']
+                    frame_count = item['frame_count']
+                    label = item['label']
+                except KeyError as exc:
+                    raise WaveError(
+                        'each region must contain cue, first_frame, '
+                        'frame_count and label') from exc
+            else:
+                try:
+                    cue, first_frame, frame_count, label = item
+                except (TypeError, ValueError) as exc:
+                    raise WaveError(
+                        'each region must contain cue, first_frame, '
+                        'frame_count and label') from exc
+            cue = _coerce_int(cue, 'cue')
+            first_frame = _coerce_int(first_frame, 'first_frame')
+            frame_count = _coerce_int(frame_count, 'frame_count')
+            if cue in seen_cues:
+                raise WaveError('duplicate cue id')
+            if first_frame < 0 or frame_count < 0:
+                raise WaveError('region geometry must be non-negative')
+            if first_frame + frame_count > total_frames:
+                raise WaveError('cue region outside audio')
+            if label is not None:
+                if not isinstance(label, str):
+                    raise WaveError('label must be a string or None')
+                if len(label.encode('utf-8')) > CAPTURE_MAX_LABEL_BYTES:
+                    raise WaveError('label must use at most 64 UTF-8 bytes')
+            seen_cues.add(cue)
+            records.append({
+                'cue': cue,
+                'first_frame': first_frame,
+                'frame_count': frame_count,
+                'label': label,
+            })
+        return records
+
+    def _reconcile_after_open(self):
+        """Reconcile without touching another writer's staged data.
+
+        A reader may open while a writer is mid-batch, so this never unlinks
+        payload or temp files: only dead snapshot directories (whose flock is
+        provably released) are reclaimed, and manifest entries whose payload
+        vanished are trimmed.  The exclusive-locked commit path owns all data
+        file garbage collection.
+        """
+        self._reap_dead_snapshots_locked()
+        survivors = []
+        for entry in self._manifest['blocks']:
+            path = _block_path(self.directory, entry['channel'],
+                               entry['block'], entry['revision'])
+            if os.path.isfile(path) and os.path.getsize(path) == entry['bytes']:
+                survivors.append(entry)
+            else:
+                self._blocks.pop((entry['channel'], entry['block']), None)
+        if len(survivors) != len(self._manifest['blocks']):
+            self._manifest['blocks'] = survivors
+            self._write_manifest(self.directory, self._manifest)
+
+    # ------------------------------------------------------------------ put
+
+    def put(self, blocks):
+        # Phase 1 (no directory lock): consume the (possibly slow or blocking)
+        # iterable one item at a time, validating each input and staging its
+        # payload to a uniquely named temp file.  Readers ignore temp files,
+        # so they keep working while a batch is still arriving, and nothing
+        # here can make a half-applied batch visible.
+        prepared = []
+        coords = set()
+        staged = []
+        count = 0
+        try:
+            iterator = iter(blocks)
+        except TypeError as exc:
+            raise WaveError('blocks must be an iterable') from exc
+        try:
+            for item in iterator:
+                count += 1
+                if count > CAPTURE_MAX_BLOCKS_PER_BATCH:
+                    raise WaveError('a batch must contain 1-32 blocks')
+                try:
+                    channel, first_frame, revision, pcm = item
+                except (TypeError, ValueError) as exc:
+                    raise WaveError(
+                        'each block must be (channel, first_frame, '
+                        'revision, pcm)') from exc
+                channel = _coerce_int(channel, 'channel')
+                first_frame = _coerce_int(first_frame, 'first_frame')
+                revision = _coerce_int(revision, 'revision')
+                if not 0 <= channel < self.channels:
+                    raise WaveError('channel out of range')
+                if first_frame % CAPTURE_BLOCK_FRAMES:
+                    raise WaveError(
+                        'first_frame must start on a block boundary')
+                block_index = first_frame // CAPTURE_BLOCK_FRAMES
+                block_first, block_last = _block_span(
+                    block_index, self.total_frames)
+                if block_first != first_frame or block_last <= block_first:
+                    raise WaveError(
+                        'block coordinate outside the recording')
+                expected_bytes = (block_last - block_first) * self._width
+                if not 1 <= revision <= CAPTURE_MAX_REVISION:
+                    raise WaveError('revision out of range')
+                if isinstance(pcm, str) or not isinstance(
+                        pcm, (bytes, bytearray, memoryview)):
+                    raise WaveError('pcm must be raw bytes')
+                pcm = bytes(pcm)
+                if len(pcm) != expected_bytes:
+                    raise WaveError(
+                        'pcm byte count does not match block frames')
+                coord = (channel, block_index)
+                if coord in coords:
+                    raise WaveError('duplicate block coordinate in batch')
+                coords.add(coord)
+                current = self._blocks.get(coord)
+                if current is None:
+                    if revision != 1:
+                        raise WaveError(
+                            'first revision of a block must be 1')
+                elif revision == current['revision']:
+                    if pcm != self._read_committed_bytes(coord, current):
+                        raise WaveError(
+                            'conflicting content for the current revision')
+                elif revision != current['revision'] + 1:
+                    raise WaveError(
+                        'correction revision must be current + 1')
+
+                tmp_path = None
+                if current is None or revision != current['revision']:
+                    tmp_path = _stage_bytes(self.directory, pcm)
+                    staged.append(tmp_path)
+                prepared.append((coord, revision, pcm, tmp_path))
+        except WaveError:
+            self._discard_staged(staged)
+            raise
+        except Exception as exc:
+            self._discard_staged(staged)
+            raise WaveError(f'block iteration failed: {exc}') from exc
+        if count == 0:
+            raise WaveError('a batch must contain 1-32 blocks')
+
+        # Phase 2: the exclusive lock guards only the short rename + commit.
+        lock = _DirectoryLock(self.directory, shared=False)
+        try:
+            results = []
+            new_entries = []
+            for coord, revision, pcm, tmp_path in prepared:
+                current = self._blocks.get(coord)
+                if current is None:
+                    if revision != 1:
+                        raise WaveError(
+                            'first revision of a block must be 1')
+                elif revision == current['revision']:
+                    if pcm != self._read_committed_bytes(coord, current):
+                        raise WaveError(
+                            'conflicting content for the current revision')
+                elif revision != current['revision'] + 1:
+                    raise WaveError(
+                        'correction revision must be current + 1')
+                if current is not None and revision == current['revision']:
+                    results.append('duplicate')
+                else:
+                    results.append(STATUS_OK)
+                    final_path = _block_path(
+                        self.directory, coord[0], coord[1], revision)
+                    os.replace(tmp_path, final_path)
+                    staged.remove(tmp_path)
+                    new_entries.append({
+                        'channel': coord[0],
+                        'block': coord[1],
+                        'revision': revision,
+                        'bytes': len(pcm),
+                    })
+
+            # Publish renamed payloads durably before the manifest points at
+            # them; _atomic_write_bytes fsyncs the directory on commit too.
+            if new_entries:
+                dir_fd = os.open(self.directory, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            new_manifest = json.loads(json.dumps(self._manifest))
+            positions = {
+                (entry['channel'], entry['block']): index
+                for index, entry in enumerate(new_manifest['blocks'])
+            }
+            for entry in new_entries:
+                key = (entry['channel'], entry['block'])
+                position = positions.get(key)
+                if position is None:
+                    positions[key] = len(new_manifest['blocks'])
+                    new_manifest['blocks'].append(entry)
+                else:
+                    new_manifest['blocks'][position] = entry
+            # Single publication point: the manifest replace is the commit.
+            self._write_manifest(self.directory, new_manifest)
+            self._manifest = new_manifest
+            self._blocks = {
+                (entry['channel'], entry['block']): entry
+                for entry in new_manifest['blocks']
+            }
+            self._garbage_collect_locked()
+            return tuple(results)
+        except BaseException:
+            # Un-renamed temp payloads are discarded; any already renamed file
+            # is unreferenced by the unchanged manifest and is reclaimed by the
+            # next successful commit's garbage collection.
+            self._discard_staged(staged)
+            raise
+        finally:
+            lock.release()
+
+    @staticmethod
+    def _discard_staged(staged):
+        for path in staged:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+    def _read_committed_bytes(self, coord, entry):
+        path = _block_path(self.directory, coord[0], coord[1],
+                           entry['revision'])
+        with open(path, 'rb') as handle:
+            data = handle.read(entry['bytes'])
+        if len(data) != entry['bytes']:
+            raise WaveError('committed block is truncated')
+        return data
+
+    # -------------------------------------------------------------- snapshot
+
+    def snapshot(self):
+        lock = _DirectoryLock(self.directory, shared=True)
+        try:
+            serial = 1
+            while True:
+                snap_dir = os.path.join(
+                    self.directory, f'{CAPTURE_SNAP_PREFIX}{serial:08d}')
+                try:
+                    os.mkdir(snap_dir)
+                    break
+                except FileExistsError:
+                    serial += 1
+            pinned = {
+                coord: entry['revision']
+                for coord, entry in self._blocks.items()
+            }
+            pin_path = os.path.join(snap_dir, 'pin.json')
+            payload = {
+                f'{channel}/{block_index}': revision
+                for (channel, block_index), revision in sorted(pinned.items())
+            }
+            _atomic_write_bytes(
+                pin_path,
+                (json.dumps(payload, separators=(',', ':')) + '\n')
+                .encode('utf-8'))
+            # Hold this flock for the snapshot's lifetime: the garbage
+            # collector treats a locked pin file as a live snapshot.
+            pin_fd = os.open(pin_path, os.O_RDONLY)
+            try:
+                fcntl.flock(pin_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BaseException:
+                os.close(pin_fd)
+                shutil.rmtree(snap_dir, ignore_errors=True)
+                raise
+            try:
+                return CaptureSnapshot(self, snap_dir, pinned,
+                                       self._regions, pin_fd)
+            except BaseException:
+                os.close(pin_fd)
+                shutil.rmtree(snap_dir, ignore_errors=True)
+                raise
+        finally:
+            lock.release()
+
+    @property
+    def regions(self):
+        return self._regions
+
+    def close(self):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    # ------------------------------------------------------------- internals
+
+    @staticmethod
+    def _write_manifest(directory, manifest):
+        _atomic_write_bytes(
+            os.path.join(directory, CAPTURE_MANIFEST),
+            (json.dumps(manifest, separators=(',', ':')) + '\n')
+            .encode('utf-8'))
+
+    def _reap_dead_snapshots_locked(self):
+        """Remove snapshot directories whose pin flock has been released."""
+        self._live_pins_locked()  # the helper reaps dead snapshots as it goes
+
+    def _live_pins_locked(self):
+        """Return pinned ``(channel, block, revision)`` triples of live snaps."""
+        pinned_revisions = set()
+        for name in sorted(os.listdir(self.directory)):
+            snap_dir = os.path.join(self.directory, name)
+            if not (name.startswith(CAPTURE_SNAP_PREFIX)
+                    and os.path.isdir(snap_dir)):
+                continue
+            pin_path = os.path.join(snap_dir, 'pin.json')
+            try:
+                with open(pin_path, 'rb') as handle:
+                    raw = json.loads(handle.read().decode('utf-8'))
+                if not isinstance(raw, dict):
+                    raise ValueError('pin must be an object')
+            except (OSError, ValueError, json.JSONDecodeError):
+                # A pin we cannot parse might still belong to a live reader;
+                # leave the directory and its block files alone rather than
+                # risk reclaiming data a snapshot needs.
+                continue
+            probe = os.open(pin_path, os.O_RDONLY)
+            try:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    for key, revision in raw.items():
+                        try:
+                            channel_text, block_text = key.split('/')
+                            pinned_revisions.add(
+                                (int(channel_text), int(block_text),
+                                 int(revision)))
+                        except (ValueError, AttributeError):
+                            continue
+                else:
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+                    shutil.rmtree(snap_dir, ignore_errors=True)
+            finally:
+                os.close(probe)
+        return pinned_revisions
+
+    def _garbage_collect_locked(self):
+        """Reclaim staging temp files and block files nobody can still read.
+
+        Only a writer holding the exclusive directory lock reaches here, so
+        every ``.tmp-*`` staging file belongs either to this call (already
+        renamed out) or to a previously killed process: both are safe to
+        remove.
+        """
+        for name in os.listdir(self.directory):
+            if name.startswith(CAPTURE_TMP_PREFIX):
+                path = os.path.join(self.directory, name)
+                try:
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        os.unlink(path)
+                except FileNotFoundError:
+                    pass
+        pinned_revisions = self._live_pins_locked()
+        current = {
+            (entry['channel'], entry['block']): entry['revision']
+            for entry in self._manifest['blocks']
+        }
+        for name in os.listdir(self.directory):
+            parsed = _parse_block_filename(name)
+            if parsed is None:
+                continue
+            channel, block_index, revision = parsed
+            coord = (channel, block_index)
+            keep = (current.get(coord) == revision
+                    or (channel, block_index, revision) in pinned_revisions)
+            if not keep:
+                try:
+                    os.unlink(os.path.join(self.directory, name))
+                except FileNotFoundError:
+                    pass

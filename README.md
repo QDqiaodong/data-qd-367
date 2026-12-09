@@ -29,3 +29,21 @@ python3 -B acceptance.py
 python3 -B fuzz_check.py
 python3 -B fuzz_damaged.py
 ```
+
+## In-progress capture archive
+
+`CaptureArchive` stores a multi-channel field recording while collection is still running, so a declared full-length PCM WAVE can be reviewed before every sample has arrived. Channels are captured independently as 4096-frame mono blocks (the final block is shorter); a block's payload is the raw little-endian PCM bytes for that channel's actual frame count.
+
+- `CaptureArchive.create(directory, channels, bits, rate, total_frames, regions)` initializes an empty directory; `CaptureArchive.open(directory)` reopens one. Channels, bit depth (8/16/24/32), sample rate and `Region` semantics match the PCM profile above. The full interleaved PCM is at most 64 MiB, with at most 64 regions whose labels are at most 64 UTF-8 bytes. Frames and channels are numbered from 0.
+- `put(blocks)` accepts 1–32 `(channel, first_frame, revision, pcm)` items from an iterable; block coordinates may not repeat in a batch. A block's first revision is 1 and each correction must be exactly the current revision plus one (up to 2³¹−1). Re-sending the current revision with identical bytes returns `'duplicate'`; new blocks and legal corrections return `'ok'`, in input order. Bad revisions, coordinates, byte counts, same-revision content conflicts or a failing iterable raise `WaveError` and leave every committed sample and revision untouched.
+- Payloads are staged to uniquely named temp files as each input arrives (without holding the write lock), then renamed and published with a single atomic manifest replace under an exclusive lock. A returned batch is fully durable after reopen; a process killed before the return either never applied or applied the whole batch — never a partial correction or partial new block. Retrying an identical current-revision batch is safe.
+- `snapshot()` returns an independent fixed read view: its `.regions` and `.read(cue)` keep the coverage and sample bytes present when it opened, so later backfills or corrections never change it. `read` honors the 4 MiB read budget and returns interleaved PCM in the original channel order; point cues return `b''`, unknown cues raise, and a region whose any channel block is absent raises a `WaveError` containing `missing` while other complete regions stay readable. Snapshot liveness is tracked with an flock, so a hard-killed reader is reaped automatically and old revisions are garbage-collected only when no snapshot pins them.
+- One writer may run alongside up to two reader processes (which only ever take shared locks and never delete another process's files). Opening a snapshot and reading a ≤ 64 KiB region completes within 2 seconds even while the writer waits mid-iterable. Settled directory usage stays within the full PCM size plus 8 MiB (temp files, logs and unlinked-but-open files included), and a reader's extra Python heap peak stays under 12 MiB.
+
+`acceptance_capture.py` drives the ~16 MiB stereo scenario across processes: a retained snapshot across a hard-killed paused batch, reopen verification, a clean correction/backfill commit, then 20 MiB of repeated corrections with space and heap checks plus duplicate/conflict handling. `stress_capture.py` runs one writer against two concurrent reader processes. `test_capture_archive.py` covers validation, revisioning, snapshot immutability, garbage collection, reconciliation and the concurrent-reader invariant.
+
+```sh
+python3 -B acceptance_capture.py
+python3 -B stress_capture.py
+python3 -B -m unittest test_capture_archive -v
+```
