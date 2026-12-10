@@ -10,6 +10,7 @@ import signal
 import stat
 import struct
 import tempfile
+import zlib
 
 MAX_METADATA = 1024 * 1024
 MAX_READ = 4 * 1024 * 1024
@@ -52,6 +53,26 @@ CAPTURE_PROT_PREFIX = 'prot-'
 CAPTURE_PROT_SUFFIX = '.par'
 CAPTURE_PROTECTED_MIN_CHANNELS = 2
 CAPTURE_PROTECTED_MAX_CHANNELS = 8
+
+# Whole-pack import (CaptureArchive.import_pack).  A pack is:
+#   b'CPK1' + <u16 record count>
+#   repeated records: <BIIH> (channel, first_frame, revision, comp_len)
+#                     + exactly comp_len bytes of one complete zlib stream
+#   + 32-byte SHA-256 over every preceding pack byte
+#   + EOF (no trailing bytes).
+CAPTURE_PACK_MAGIC = b'CPK1'
+CAPTURE_PACK_HEADER_STRUCT = struct.Struct('<4sH')
+CAPTURE_PACK_RECORD_STRUCT = struct.Struct('<BIIH')
+CAPTURE_PACK_HEADER_SIZE = CAPTURE_PACK_HEADER_STRUCT.size       # 6
+CAPTURE_PACK_RECORD_SIZE = CAPTURE_PACK_RECORD_STRUCT.size       # 11
+CAPTURE_PACK_MAX_RECORDS = 2048
+CAPTURE_PACK_MAX_COMPRESSED = 17408
+CAPTURE_PACK_DIGEST_SIZE = DIGEST_SIZE
+# Owner lease markers let garbage collection distinguish a live writer's
+# staged temp files (a pack importer can be blocked at the pack tail for a
+# long time while another writer commits) from leftovers of a killed process.
+CAPTURE_WRITER_MARKER_PREFIX = '.writer-'
+CAPTURE_WRITER_MARKER_SUFFIX = '.lock'
 
 
 class WaveError(ValueError):
@@ -535,6 +556,97 @@ class _DirectoryLock:
         self.release()
 
 
+class _WriterLease:
+    """Per-call ownership marker for a batch/pack writer.
+
+    The marker file carries an exclusive flock for the whole ``put`` /
+    ``import_pack`` call (including the long, lock-free input/staging phase).
+    Garbage collection probes markers with a non-blocking lock: a held marker
+    means another live writer owns its ``.tmp-<token>-*`` staging files; a
+    releasable marker belongs to a process that was killed and whose stages
+    are safe to reclaim.  The flock is released automatically by the kernel
+    on SIGKILL.
+    """
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.token = 'w' + str(os.getpid()) + '-' + os.urandom(6).hex()
+        self.path = _writer_marker_path(directory, self.token)
+        self._fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                           0o600)
+        try:
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(self._fd)
+            self._fd = -1
+            try:
+                os.unlink(self.path)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def release(self):
+        if self._fd >= 0:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = -1
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+
+
+def _writer_marker_path(directory, owner):
+    return os.path.join(
+        directory,
+        CAPTURE_WRITER_MARKER_PREFIX + owner + CAPTURE_WRITER_MARKER_SUFFIX)
+
+
+def _tmp_owner_token(name):
+    """Return the lease token embedded in an owner-tagged temp name.
+
+    Owner-tagged staging files look like ``.tmp-<token>-<random>``; legacy
+    ``mkstemp`` names (``.tmp-<random>``) have no owner segment and are
+    always reclaimable.
+    """
+    if not name.startswith(CAPTURE_TMP_PREFIX):
+        return None
+    rest = name[len(CAPTURE_TMP_PREFIX):]
+    if '-' not in rest:
+        return None
+    owner, _random = rest.rsplit('-', 1)
+    return owner or None
+
+
+def _writer_lease_is_live(directory, owner):
+    """True iff the owner's marker flock is currently held by a live caller."""
+    path = _writer_marker_path(directory, owner)
+    try:
+        probe = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Unreadable marker: conservatively treat its stages as live.
+        return True
+    try:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(probe)
+
+
 def _coerce_int(value, what):
     if isinstance(value, bool) or not isinstance(value, int):
         raise WaveError(f'{what} must be an integer')
@@ -698,14 +810,19 @@ def _atomic_write_bytes(path, data):
         os.close(dir_fd)
 
 
-def _stage_bytes(directory, data):
+def _stage_bytes(directory, data, owner=None):
     """Stage ``data`` in a uniquely named temp file; return its path.
 
     The file carries no committed block name, so readers ignore it and
     garbage collection can reclaim it safely once the exclusive lock shows
-    no writer is actively staging.
+    no writer is actively staging.  When ``owner`` is a lease token the name
+    embeds it so owner-aware garbage collection can skip a live writer's
+    files (used by both ``put`` and ``import_pack``).
     """
-    fd, tmp = tempfile.mkstemp(prefix=CAPTURE_TMP_PREFIX, dir=directory)
+    prefix = CAPTURE_TMP_PREFIX
+    if owner:
+        prefix = CAPTURE_TMP_PREFIX + owner + '-'
+    fd, tmp = tempfile.mkstemp(prefix=prefix, dir=directory)
     try:
         with os.fdopen(fd, 'wb') as handle:
             handle.write(data)
@@ -718,6 +835,99 @@ def _stage_bytes(directory, data):
             pass
         raise
     return tmp
+
+
+class _PackSourceReader:
+    """Exact-framing reader for a pack source exposing only ``read(n)``.
+
+    Non-empty short reads are tolerated (looped until the requested count is
+    gathered); an empty read means EOF and surfaces as a format error when
+    more bytes were expected.  Every byte consumed as part of the pack
+    prefix is fed to the SHA-256 hasher exactly once; the 32-byte digest is
+    read without hashing.  Any bytes a misbehaving source returns past the
+    requested count are buffered and later reported as trailing bytes.
+    """
+
+    def __init__(self, source):
+        self._source = source
+        self._pending = b''
+        self.hasher = hashlib.sha256()
+
+    def _raw_read(self, count):
+        try:
+            chunk = self._source.read(count)
+        except OSError as exc:
+            raise WaveError(f'pack input I/O error: {exc}') from exc
+        if chunk is None:
+            return b''
+        if isinstance(chunk, (bytearray, memoryview)):
+            chunk = bytes(chunk)
+        if not isinstance(chunk, bytes):
+            raise WaveError(
+                'invalid pack format: source read() must return bytes')
+        return chunk
+
+    def read_exact(self, count, *, hash_bytes=True):
+        out = bytearray()
+        while len(out) < count:
+            if self._pending:
+                take = self._pending[:count - len(out)]
+                out.extend(take)
+                self._pending = self._pending[len(take):]
+                continue
+            chunk = self._raw_read(count - len(out))
+            if not chunk:
+                raise WaveError(
+                    'invalid pack format: unexpected end of pack before '
+                    'the declared record/digest boundary')
+            needed = count - len(out)
+            if len(chunk) > needed:
+                self._pending = chunk[needed:]
+                chunk = chunk[:needed]
+            out.extend(chunk)
+        data = bytes(out)
+        if hash_bytes:
+            self.hasher.update(data)
+        return data
+
+    def ensure_eof(self):
+        if self._pending:
+            raise WaveError(
+                'invalid pack format: extra bytes after the pack digest')
+        trailing = self._raw_read(1)
+        if trailing:
+            raise WaveError(
+                'invalid pack format: extra bytes after the pack digest')
+
+
+def _decode_pack_payload(compressed, expected_length):
+    """Decode one record payload and enforce exactly one complete zlib stream.
+
+    The decompressed length must equal the block geometry's exact PCM byte
+    count.  A truncated stream, a zlib error, output longer than the block
+    (a decompression bomb or wrong geometry) or any bytes after the zlib
+    stream are all format errors.  The output cap keeps the per-record heap
+    footprint bounded regardless of the compressed input.
+    """
+    decoder = zlib.decompressobj()
+    try:
+        decoded = decoder.decompress(compressed, expected_length + 1)
+        tail = decoder.flush()
+    except zlib.error as exc:
+        raise WaveError(
+            f'invalid pack format: record payload is not a zlib stream: '
+            f'{exc}') from exc
+    if tail:
+        decoded += tail
+    if not decoder.eof or decoder.unused_data:
+        raise WaveError(
+            'invalid pack format: record payload must be exactly one '
+            'complete zlib stream with no trailing bytes')
+    if len(decoded) != expected_length:
+        raise WaveError(
+            'invalid pack format: decoded PCM length does not match the '
+            "block's actual frame count")
+    return decoded
 
 
 class CaptureSnapshot:
@@ -1177,6 +1387,18 @@ class CaptureArchive:
     # ------------------------------------------------------------------ put
 
     def put(self, blocks):
+        """Commit one 1–32 block batch with the revision/duplicate protocol.
+
+        A per-call writer lease tags this call's staging files so a concurrent
+        pack import (or its garbage collection) never reaps them, and vice
+        versa.  The commit re-reads the manifest under the exclusive lock so
+        two pre-opened write ends (a direct ``put`` and an ``import_pack``
+        process) cannot overwrite each other's commits.
+        """
+        with _WriterLease(self.directory) as lease:
+            return self._put_blocks(blocks, lease.token)
+
+    def _put_blocks(self, blocks, owner):
         # Phase 1 (no directory lock): consume the (possibly slow or blocking)
         # iterable one item at a time, validating each input and staging its
         # payload to a uniquely named temp file.  Readers ignore temp files,
@@ -1248,7 +1470,7 @@ class CaptureArchive:
 
                 tmp_path = None
                 if current is None or revision != current['revision']:
-                    tmp_path = _stage_bytes(self.directory, pcm)
+                    tmp_path = _stage_bytes(self.directory, pcm, owner=owner)
                     staged.append(tmp_path)
                 prepared.append((coord, revision, pcm, tmp_path))
         except WaveError:
@@ -1278,8 +1500,18 @@ class CaptureArchive:
     def _commit_default_locked(self, prepared, staged):
         results = []
         new_entries = []
+        # The exclusive lock serializes commits across processes; re-read the
+        # manifest here so a long-lived handle cannot build its commit on a
+        # stale cache and overwrite another writer's commit (a pack import
+        # may have committed while this batch was still arriving).
+        fresh_manifest = self._read_manifest_file(self.directory)
+        self._check_manifest(fresh_manifest)
+        fresh_blocks = {
+            (entry['channel'], entry['block']): entry
+            for entry in fresh_manifest['blocks']
+        }
         for coord, revision, pcm, tmp_path in prepared:
-            current = self._blocks.get(coord)
+            current = fresh_blocks.get(coord)
             if current is None:
                 if revision != 1:
                     raise WaveError(
@@ -1293,6 +1525,18 @@ class CaptureArchive:
                     'correction revision must be current + 1')
             if current is not None and revision == current['revision']:
                 results.append('duplicate')
+                # Phase 1 may have staged a payload when its cached state was
+                # stale; under the fresh lock state this is an identical
+                # retransmission, so the staged copy is discarded.
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except FileNotFoundError:
+                        pass
+                    try:
+                        staged.remove(tmp_path)
+                    except ValueError:
+                        pass
             else:
                 results.append(STATUS_OK)
                 final_path = _block_path(
@@ -1309,12 +1553,10 @@ class CaptureArchive:
         # Publish renamed payloads durably before the manifest points at
         # them; _atomic_write_bytes fsyncs the directory on commit too.
         if new_entries:
-            dir_fd = os.open(self.directory, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        new_manifest = json.loads(json.dumps(self._manifest))
+            _fsync_directory(self.directory)
+        # ``fresh_manifest`` is a private parse from disk under the lock, so
+        # merge into it directly (no whole-manifest JSON copy on the heap).
+        new_manifest = fresh_manifest
         positions = {
             (entry['channel'], entry['block']): index
             for index, entry in enumerate(new_manifest['blocks'])
@@ -1336,6 +1578,231 @@ class CaptureArchive:
         }
         self._garbage_collect_locked()
         return tuple(results)
+
+    # ---------------------------------------------------------- import_pack
+
+    def import_pack(self, source):
+        """Atomically import one complete ``CPK1`` pack from ``source``.
+
+        ``source`` only needs ``read(n)``; non-empty short reads are legal
+        and ``b''`` is EOF.  The pack carries 1–2048 mono block records
+        (``<BIIH>`` coordinate/revision/compressed-length plus one complete
+        zlib payload of the block's original PCM) followed by the SHA-256 of
+        every preceding pack byte and then EOF.  Every structural, field,
+        decoding, digest and EOF problem raises :class:`WaveError` whose
+        message contains ``format``; a syntactically valid pack that cannot
+        satisfy the revision/duplicate/conflict rules against the committed
+        state at commit time raises one containing ``conflict`` and publishes
+        nothing.  Returns the same ``'ok'``/``'duplicate'`` tuple as
+        :meth:`put`, in pack order.  Protected archives reject the import.
+        """
+        if self.protected:
+            raise WaveError(
+                'import_pack is not supported in protected capture mode')
+        lease = _WriterLease(self.directory)
+        staged = []
+        try:
+            return self._import_pack_stream(source, lease.token, staged)
+        except WaveError:
+            self._discard_staged(staged)
+            raise
+        except OSError as exc:
+            self._discard_staged(staged)
+            raise WaveError(f'import pack I/O failure: {exc}') from exc
+        finally:
+            lease.release()
+
+    def _import_pack_stream(self, source, owner, staged):
+        reader = _PackSourceReader(source)
+
+        header = reader.read_exact(CAPTURE_PACK_HEADER_SIZE)
+        magic, record_count = CAPTURE_PACK_HEADER_STRUCT.unpack(header)
+        if magic != CAPTURE_PACK_MAGIC:
+            raise WaveError(
+                f'invalid pack format: bad magic {magic!r}, expected '
+                f'{CAPTURE_PACK_MAGIC!r}')
+        if not isinstance(record_count, int) or \
+                not 1 <= record_count <= CAPTURE_PACK_MAX_RECORDS:
+            raise WaveError(
+                f'invalid pack format: record count {record_count} is outside '
+                f'1..{CAPTURE_PACK_MAX_RECORDS}')
+
+        prepared = []
+        seen_coords = set()
+        for record_index in range(record_count):
+            record_header = reader.read_exact(CAPTURE_PACK_RECORD_SIZE)
+            channel, first_frame, revision, comp_length = \
+                CAPTURE_PACK_RECORD_STRUCT.unpack(record_header)
+
+            # Deterministic field/geometry validation: these are pack-format
+            # rules (the state-dependent revision rules are re-checked under
+            # the lock against the fresh committed manifest).
+            if not 0 <= channel < self.channels:
+                raise WaveError(
+                    f'invalid pack format: record {record_index} channel '
+                    f'{channel} out of range for {self.channels} channels')
+            if first_frame % CAPTURE_BLOCK_FRAMES != 0:
+                raise WaveError(
+                    f'invalid pack format: record {record_index} first_frame '
+                    f'{first_frame} is not on a {CAPTURE_BLOCK_FRAMES}-frame '
+                    f'boundary')
+            block_index = first_frame // CAPTURE_BLOCK_FRAMES
+            block_first, block_last = _block_span(
+                block_index, self.total_frames)
+            if block_first != first_frame or block_last <= block_first:
+                raise WaveError(
+                    f'invalid pack format: record {record_index} coordinate '
+                    f'(channel={channel}, block={block_index}) is outside '
+                    f'the recording of {self.total_frames} frames')
+            expected_length = (block_last - block_first) * self._width
+            if not 1 <= revision <= CAPTURE_MAX_REVISION:
+                raise WaveError(
+                    f'invalid pack format: record {record_index} revision '
+                    f'{revision} out of range')
+            if not 1 <= comp_length <= CAPTURE_PACK_MAX_COMPRESSED:
+                raise WaveError(
+                    f'invalid pack format: record {record_index} compressed '
+                    f'length {comp_length} is outside '
+                    f'1..{CAPTURE_PACK_MAX_COMPRESSED}')
+            coord = (channel, block_index)
+            if coord in seen_coords:
+                raise WaveError(
+                    f'invalid pack format: duplicate coordinate {coord} '
+                    f'within the pack')
+            seen_coords.add(coord)
+
+            compressed = reader.read_exact(comp_length)
+            pcm = _decode_pack_payload(compressed, expected_length)
+            tmp_path = _stage_bytes(self.directory, pcm, owner=owner)
+            staged.append(tmp_path)
+            prepared.append((coord, revision, tmp_path, expected_length))
+
+        # The digest covers the header and every record header/payload just
+        # consumed (the hasher saw exactly those bytes).  The digest itself
+        # and the following EOF are not part of the hashed prefix.
+        expected_digest = reader.read_exact(
+            CAPTURE_PACK_DIGEST_SIZE, hash_bytes=False)
+        reader.ensure_eof()
+        actual_digest = reader.hasher.digest()
+        if not hmac.compare_digest(expected_digest, actual_digest):
+            raise WaveError(
+                'invalid pack format: SHA-256 digest mismatch over the pack '
+                'prefix')
+
+        # Phase 2: the exclusive lock guards the short all-or-nothing commit.
+        # The input has been fully consumed (including the tail), so holding
+        # the lock here never blocks a direct writer that is still waiting at
+        # an unconsumed pack tail in another process.
+        lock = _DirectoryLock(self.directory, shared=False)
+        try:
+            return self._commit_pack_locked(prepared, staged)
+        finally:
+            lock.release()
+
+    def _commit_pack_locked(self, prepared, staged):
+        """Validate the whole pack against fresh state, then publish it.
+
+        Every revision/duplicate/conflict decision runs before any payload
+        rename, so a rejected pack leaves the manifest and every committed
+        block untouched and all staging files are discarded by the caller.
+        The manifest is re-read from disk under the lock so a direct ``put``
+        that committed while this pack was streaming at its tail is the
+        state the pack is judged against.
+        """
+        fresh_manifest = self._read_manifest_file(self.directory)
+        self._check_manifest(fresh_manifest)
+        fresh_blocks = {
+            (entry['channel'], entry['block']): entry
+            for entry in fresh_manifest['blocks']
+        }
+
+        decisions = []
+        outcomes = []
+        for coord, revision, tmp_path, expected_length in prepared:
+            current = fresh_blocks.get(coord)
+            if current is None:
+                if revision != 1:
+                    raise WaveError(
+                        f'pack conflict at coordinate {coord}: first '
+                        f'revision of a block must be 1')
+                outcome = STATUS_OK
+            elif revision == current['revision']:
+                committed = self._read_committed_bytes(coord, current)
+                with open(tmp_path, 'rb') as handle:
+                    pack_pcm = handle.read(expected_length)
+                if len(pack_pcm) != expected_length \
+                        or pack_pcm != committed:
+                    raise WaveError(
+                        f'pack conflict at coordinate {coord}: revision '
+                        f'{revision} is already confirmed with different '
+                        f'bytes')
+                outcome = 'duplicate'
+            elif revision != current['revision'] + 1:
+                raise WaveError(
+                    f'pack conflict at coordinate {coord}: pack revision '
+                    f'{revision} does not follow the committed revision '
+                    f"{current['revision']}")
+            else:
+                outcome = STATUS_OK
+            decisions.append(
+                (coord, revision, tmp_path, expected_length, outcome))
+            outcomes.append(outcome)
+
+        # All records satisfy the commit rules: publish payloads under their
+        # immutable revisioned names.  Duplicate staging copies are removed.
+        new_entries = []
+        for coord, revision, tmp_path, expected_length, outcome in decisions:
+            if outcome == 'duplicate':
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+                try:
+                    staged.remove(tmp_path)
+                except ValueError:
+                    pass
+                continue
+            final_path = _block_path(
+                self.directory, coord[0], coord[1], revision)
+            os.replace(tmp_path, final_path)
+            staged.remove(tmp_path)
+            new_entries.append({
+                'channel': coord[0],
+                'block': coord[1],
+                'revision': revision,
+                'bytes': expected_length,
+            })
+
+        if new_entries:
+            _fsync_directory(self.directory)
+
+        # Merge into the private fresh manifest; the atomic replace below is
+        # the single publication point and then this becomes the live cache.
+        new_manifest = fresh_manifest
+        positions = {
+            (entry['channel'], entry['block']): index
+            for index, entry in enumerate(new_manifest['blocks'])
+        }
+        for entry in new_entries:
+            key = (entry['channel'], entry['block'])
+            position = positions.get(key)
+            if position is None:
+                positions[key] = len(new_manifest['blocks'])
+                new_manifest['blocks'].append(entry)
+            else:
+                new_manifest['blocks'][position] = entry
+        # Single publication point: the manifest replace commits the whole
+        # pack atomically; new snapshots see either the old or the new state.
+        self._write_manifest(self.directory, new_manifest)
+        self._manifest = new_manifest
+        self._blocks = {
+            (entry['channel'], entry['block']): entry
+            for entry in new_manifest['blocks']
+        }
+        self._garbage_collect_locked()
+        return tuple(outcomes)
+
+    # ------------------------------------------------------- protected stripes
 
     def _resolve_current_stripe(self, stripe):
         """Verify/recover the current committed state of one stripe.
@@ -1716,19 +2183,43 @@ class CaptureArchive:
     def _garbage_collect_locked(self):
         """Reclaim staging temp files and block files nobody can still read.
 
-        Only a writer holding the exclusive directory lock reaches here, so
-        every ``.tmp-*`` staging file belongs either to this call (already
-        renamed out) or to a previously killed process: both are safe to
-        remove.
+        Only a writer holding the exclusive directory lock reaches here.
+        Owner-tagged ``.tmp-<token>-*`` files whose lease marker is still
+        locked belong to a live writer (a direct ``put`` or a pack import
+        paused at its tail) and are skipped; every other temp file is either
+        this call's already-renamed staging or a leftover of a killed
+        process and is safe to remove.
         """
         for name in os.listdir(self.directory):
-            if name.startswith(CAPTURE_TMP_PREFIX):
-                path = os.path.join(self.directory, name)
+            if not name.startswith(CAPTURE_TMP_PREFIX):
+                continue
+            owner = _tmp_owner_token(name)
+            if owner is not None and _writer_lease_is_live(
+                    self.directory, owner):
+                continue
+            if owner is not None:
                 try:
-                    if os.path.isdir(path) and not os.path.islink(path):
-                        shutil.rmtree(path, ignore_errors=True)
-                    else:
-                        os.unlink(path)
+                    os.unlink(_writer_marker_path(self.directory, owner))
+                except FileNotFoundError:
+                    pass
+            path = os.path.join(self.directory, name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+        # Reap lease markers abandoned by hard-killed writer processes.
+        for name in os.listdir(self.directory):
+            if not (name.startswith(CAPTURE_WRITER_MARKER_PREFIX)
+                    and name.endswith(CAPTURE_WRITER_MARKER_SUFFIX)):
+                continue
+            owner = name[len(CAPTURE_WRITER_MARKER_PREFIX):
+                         -len(CAPTURE_WRITER_MARKER_SUFFIX)]
+            if not _writer_lease_is_live(self.directory, owner):
+                try:
+                    os.unlink(os.path.join(self.directory, name))
                 except FileNotFoundError:
                     pass
         pinned_revisions, pinned_protection_files = self._live_pins_locked()
