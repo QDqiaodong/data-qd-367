@@ -1771,6 +1771,718 @@ class CaptureArchive:
                 pass
 
 
+# ====================================================================== Rolling
+#
+# Fixed-capacity rolling capture for an all-night recorder: one writer keeps
+# the newest ``capacity`` stripes (each a full 4096-frame interleaved PCM
+# block) in a single fixed ring file; the oldest stripe leaves the window at
+# every sliding append.  Review views copy the exact selected bytes into
+# process memory, so regions pinned by a reviewer keep their original bytes
+# after the stripes slide out of the window and the ring slots are reused.
+#
+# Crash protocol (arbitrary SIGKILL, including inside an append): stripe ``i``
+# is stored at ring slot ``i % (capacity + 1)``.  The extra slot means the
+# slot the next append writes is never part of the currently committed
+# window (a committed window is the last ``capacity`` contiguous stripes and
+# occupies exactly ``capacity`` of the ``capacity + 1`` slots).  The ring
+# write + fsync happens before the atomic manifest replace that is the single
+# commit point.  A kill before the manifest commit leaves the complete old
+# window; a kill after it leaves the complete window advanced by one stripe.
+
+ROLLING_FORMAT = 'wave-cues-rolling'
+ROLLING_VERSION = 1
+ROLLING_STRIPE_FRAMES = 4096
+ROLLING_MIN_CAPACITY = 128
+ROLLING_MAX_CAPACITY = 4096
+ROLLING_MAX_PCM = 64 * 1024 * 1024
+ROLLING_MAX_FRAMES = 1 << 48
+ROLLING_MAX_STRIPES = ROLLING_MAX_FRAMES // ROLLING_STRIPE_FRAMES  # 2**36
+ROLLING_MAX_REGIONS = 8
+ROLLING_MAX_VIEW_STRIPES = 8
+ROLLING_MANIFEST = 'manifest.json'
+ROLLING_RING = 'ring.bin'
+ROLLING_TMP_PREFIX = '.roll-tmp-'
+ROLLING_CRASH_ENV = 'WAVE_CUES_ROLLING_CRASH'
+
+
+def _rolling_crash_hook(point):
+    """Test-only deterministic crash injection (inert unless env is set).
+
+    Our own acceptance scripts arm ``WAVE_CUES_ROLLING_CRASH`` with the exact
+    library point name.  The hook also recognizes the point vocabulary used by
+    the repository's other crash acceptances (``before-manifest`` etc.), so an
+    external driver written against the convention hits the same window.
+    """
+    configured = os.environ.get(ROLLING_CRASH_ENV)
+    if not configured:
+        return
+    if configured == point:
+        os.kill(os.getpid(), signal.SIGKILL)
+        return
+    if point == 'after-ring-fsync' and configured in (
+            'before-manifest', 'before-commit', 'pre-commit',
+            'after-ring', 'after-write', 'commit'):
+        # Ring stripe is durable; the manifest commit has not been published.
+        os.kill(os.getpid(), signal.SIGKILL)
+    if point == 'after-commit' and configured in (
+            'after-manifest', 'after-commit', 'committed', 'after-receipt'):
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def _rolling_read_manifest(directory):
+    manifest_path = os.path.join(directory, ROLLING_MANIFEST)
+    try:
+        with open(manifest_path, 'rb') as handle:
+            manifest = json.loads(handle.read().decode('utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WaveError('invalid rolling manifest') from exc
+    if not isinstance(manifest, dict):
+        raise WaveError('invalid rolling manifest')
+    return manifest
+
+
+def _rolling_write_manifest(directory, manifest):
+    """Atomically publish the rolling manifest (temp + replace + dir fsync)."""
+    payload = (json.dumps(manifest, separators=(',', ':')) + '\n').encode('utf-8')
+    fd, tmp = tempfile.mkstemp(prefix=ROLLING_TMP_PREFIX, dir=directory)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, os.path.join(directory, ROLLING_MANIFEST))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    _fsync_directory(directory)
+
+
+def _rolling_cleanup_temps(directory):
+    """Remove staging leftovers from a writer killed during manifest publish."""
+    for name in os.listdir(directory):
+        if name.startswith(ROLLING_TMP_PREFIX):
+            try:
+                os.unlink(os.path.join(directory, name))
+            except FileNotFoundError:
+                pass
+
+
+def _check_rolling_manifest(manifest):
+    if manifest.get('format') != ROLLING_FORMAT \
+            or manifest.get('version') != ROLLING_VERSION:
+        raise WaveError('not a rolling capture directory')
+    try:
+        channels = manifest['channels']
+        bits = manifest['bits']
+        rate = manifest['rate']
+        capacity = manifest['capacity']
+        stripe_frames = manifest['stripe_frames']
+        stripe_bytes = manifest['bytes_per_stripe']
+        ring_slots = manifest['ring_slots']
+        next_stripe = manifest['next']
+    except KeyError as exc:
+        raise WaveError('invalid rolling manifest') from exc
+    if isinstance(channels, bool) or not isinstance(channels, int) \
+            or not 1 <= channels <= 8:
+        raise WaveError('invalid rolling manifest channels')
+    if bits not in (8, 16, 24, 32):
+        raise WaveError('invalid rolling manifest bits')
+    if isinstance(rate, bool) or not isinstance(rate, int) or rate < 1:
+        raise WaveError('invalid rolling manifest rate')
+    if isinstance(capacity, bool) or not isinstance(capacity, int) \
+            or not ROLLING_MIN_CAPACITY <= capacity <= ROLLING_MAX_CAPACITY:
+        raise WaveError('invalid rolling manifest capacity')
+    width = bits // 8
+    expected_stripe_bytes = ROLLING_STRIPE_FRAMES * channels * width
+    if stripe_frames != ROLLING_STRIPE_FRAMES \
+            or stripe_bytes != expected_stripe_bytes \
+            or ring_slots != capacity + 1:
+        raise WaveError('invalid rolling manifest geometry')
+    if capacity * expected_stripe_bytes > ROLLING_MAX_PCM:
+        raise WaveError('invalid rolling manifest window size')
+    if isinstance(next_stripe, bool) or not isinstance(next_stripe, int) \
+            or not 0 <= next_stripe <= ROLLING_MAX_STRIPES:
+        raise WaveError('invalid rolling manifest position')
+
+
+def _pwrite_all(fd, data, offset):
+    view = memoryview(data)
+    done = 0
+    while done < len(data):
+        written = os.pwrite(fd, view[done:], offset + done)
+        if not written or written <= 0:
+            raise OSError('short ring write')
+        done += written
+
+
+def _pread_all(fd, length, offset):
+    buffer = bytearray(length)
+    done = 0
+    while done < length:
+        chunk = os.pread(fd, length - done, offset + done)
+        if not chunk:
+            raise OSError('unexpected end of ring file')
+        buffer[done:done + len(chunk)] = chunk
+        done += len(chunk)
+    return bytes(buffer)
+
+
+def _coerce_rolling_region(item):
+    if not isinstance(item, Region):
+        raise WaveError('each rolling region must be a Region value')
+    cue = _coerce_int(item.cue, 'region cue')
+    first_frame = _coerce_int(item.first_frame, 'first_frame')
+    frame_count = _coerce_int(item.frame_count, 'frame_count')
+    if first_frame < 0:
+        raise WaveError('region first_frame must be non-negative')
+    if frame_count <= 0:
+        raise WaveError('rolling regions must have a positive frame count')
+    if first_frame + frame_count > ROLLING_MAX_FRAMES:
+        raise WaveError('region extends beyond the 2^48-frame recording limit')
+    return item
+
+
+def _coerce_rolling_regions(regions):
+    if isinstance(regions, (str, bytes)):
+        raise WaveError('regions must be a sequence of Region values')
+    try:
+        items = list(regions)
+    except TypeError as exc:
+        raise WaveError('regions must be a sequence of Region values') from exc
+    if not 1 <= len(items) <= ROLLING_MAX_REGIONS:
+        raise WaveError('snapshot accepts between 1 and 8 regions')
+    result = []
+    seen_cues = set()
+    for item in items:
+        region = _coerce_rolling_region(item)
+        if region.cue in seen_cues:
+            raise WaveError('region cue ids must be distinct')
+        seen_cues.add(region.cue)
+        result.append(region)
+    return result
+
+
+def _region_stripe_span(region):
+    """Half-open-ish inclusive stripe-index interval touched by a region."""
+    first = region.first_frame // ROLLING_STRIPE_FRAMES
+    last = (region.first_frame + region.frame_count - 1) \
+        // ROLLING_STRIPE_FRAMES
+    return first, last
+
+
+def _merged_stripe_count(spans):
+    """Count distinct stripe indices covered by a list of [first, last] spans."""
+    merged = []
+    for lo, hi in sorted(spans):
+        if merged and lo <= merged[-1][1] + 1:
+            if hi > merged[-1][1]:
+                merged[-1][1] = hi
+        else:
+            merged.append([lo, hi])
+    return sum(hi - lo + 1 for lo, hi in merged)
+
+
+def _subtract_frame_intervals(lo, hi, selected):
+    """Return the pieces of half-open ``[lo, hi)`` not covered by ``selected``."""
+    pieces = [(lo, hi)]
+    for start, end in sorted(selected):
+        remaining = []
+        for x, y in pieces:
+            if end <= x or start >= y:
+                remaining.append((x, y))
+                continue
+            if start > x:
+                remaining.append((x, min(start, y)))
+            if end < y:
+                remaining.append((max(end, x), y))
+        pieces = [(x, y) for x, y in remaining if y > x]
+    return pieces
+
+
+def _window_bounds(manifest):
+    next_stripe = manifest['next']
+    capacity = manifest['capacity']
+    start = max(0, next_stripe - capacity) * ROLLING_STRIPE_FRAMES
+    end = next_stripe * ROLLING_STRIPE_FRAMES
+    return start, end
+
+
+def _check_range_against_window(first_frame, end_frame, w0, w1):
+    """Raise the mandated expired / not-recorded WaveError for an uncovered range."""
+    has_expired = first_frame < w0
+    has_unrecorded = end_frame > w1
+    if has_expired:
+        message = (
+            f'rolling range [{first_frame}, {end_frame}) contains expired '
+            f'frames outside the current window [{w0}, {w1})')
+        if has_unrecorded:
+            message += ' and not recorded frames beyond the window end'
+        raise WaveError(message)
+    if has_unrecorded:
+        raise WaveError(
+            f'rolling range [{first_frame}, {end_frame}) contains not '
+            f'recorded frames beyond the current window end {w1}')
+
+
+def _read_region_from_ring(ring_fd, region, stride, stripe_bytes, ring_slots):
+    """Read one region's exact interleaved PCM from the committed ring."""
+    first = region.first_frame
+    end = first + region.frame_count
+    output = bytearray(region.frame_count * stride)
+    first_stripe, last_stripe = _region_stripe_span(region)
+    for stripe in range(first_stripe, last_stripe + 1):
+        stripe_first = stripe * ROLLING_STRIPE_FRAMES
+        stripe_last = stripe_first + ROLLING_STRIPE_FRAMES
+        lo = max(first, stripe_first)
+        hi = min(end, stripe_last)
+        if hi <= lo:
+            continue
+        slot = stripe % ring_slots
+        source_offset = slot * stripe_bytes + (lo - stripe_first) * stride
+        length = (hi - lo) * stride
+        chunk = _pread_all(ring_fd, length, source_offset)
+        destination = (lo - first) * stride
+        output[destination:destination + length] = chunk
+    return bytes(output)
+
+
+class RollingView:
+    """Fixed read view of a :class:`RollingCapture`.
+
+    Every selected region's PCM is copied into this process at selection or
+    ``add`` time, so the bytes stay exact until :meth:`close` even after the
+    writer slides the window and reuses ring slots.  Reads are served from
+    those copies and never touch the directory.
+    """
+
+    def __init__(self, directory, channels, bits, capacity, entries):
+        self._directory = directory
+        self._channels = channels
+        self._bits = bits
+        self._capacity = capacity
+        self._stride = channels * (bits // 8)
+        self._stripe_bytes = ROLLING_STRIPE_FRAMES * self._stride
+        self._ring_slots = capacity + 1
+        # Entries in selection order: list of (Region, exact PCM bytes).
+        self._entries = list(entries)
+        self._closed = False
+
+    @property
+    def regions(self):
+        return tuple(region for region, _pcm in self._entries)
+
+    def read(self, cue):
+        if self._closed:
+            raise WaveError('rolling view is closed')
+        for region, pcm in self._entries:
+            if region.cue == cue:
+                return pcm
+        raise WaveError('unknown cue')
+
+    def add(self, region):
+        """Add one new region with an unused cue id; return ``None``.
+
+        Every frame of the new range must already be selected in this view
+        or still lie inside the current window.  Expired frames that were
+        never selected are rejected with ``expired``; frames the writer has
+        not recorded yet are rejected with ``not recorded``.  A failed add
+        leaves the view unchanged.
+        """
+        if self._closed:
+            raise WaveError('rolling view is closed')
+        region = _coerce_rolling_region(region)
+        if any(existing.cue == region.cue for existing, _pcm in self._entries):
+            raise WaveError('cue id already used by this rolling view')
+        if len(self._entries) >= ROLLING_MAX_REGIONS:
+            raise WaveError('a rolling view holds at most 8 regions')
+
+        spans = [_region_stripe_span(existing) for existing, _pcm in self._entries]
+        spans.append(_region_stripe_span(region))
+        if _merged_stripe_count(spans) > ROLLING_MAX_VIEW_STRIPES:
+            raise WaveError(
+                'a rolling view may cover at most 8 distinct stripes')
+
+        selected_intervals = [
+            (existing.first_frame,
+             existing.first_frame + existing.frame_count)
+            for existing, _pcm in self._entries
+        ]
+        first = region.first_frame
+        end = first + region.frame_count
+
+        lock = _DirectoryLock(self._directory, shared=True)
+        try:
+            manifest = _rolling_read_manifest(self._directory)
+            w0, w1 = _window_bounds(manifest)
+            # Only frames not already selected are demanded from the live
+            # window; per-frame (not per-stripe) semantics.
+            pieces = _subtract_frame_intervals(first, end, selected_intervals)
+            has_expired = any(piece_start < w0
+                              for piece_start, _piece_end in pieces)
+            has_unrecorded = any(piece_end > w1
+                                 for _piece_start, piece_end in pieces)
+            if has_expired:
+                raise WaveError(
+                    f'added range [{first}, {end}) contains expired frames '
+                    f'outside the current window [{w0}, {w1})')
+            if has_unrecorded:
+                raise WaveError(
+                    f'added range [{first}, {end}) contains not recorded '
+                    f'frames beyond the current window end {w1}')
+
+            blob = self._assemble_added_region(region, w0, w1)
+        except WaveError:
+            raise
+        except OSError as exc:
+            raise WaveError(f'rolling view add I/O failure: {exc}') from exc
+        finally:
+            lock.release()
+
+        # Publish the new entry only after every validation and read succeeded.
+        self._entries.append((region, blob))
+        return None
+
+    def _assemble_added_region(self, region, w0, w1):
+        """Build the new region's full interleaved bytes.
+
+        Frames still in the window come from the ring; frames outside it can
+        only be frames already selected by this view and are copied from the
+        retained blobs.  Existing blobs are also overlaid on in-window
+        overlaps (the confirmed stripe bytes are immutable and identical).
+        """
+        stride = self._stride
+        first = region.first_frame
+        end = first + region.frame_count
+        output = bytearray(region.frame_count * stride)
+
+        ring_path = os.path.join(self._directory, ROLLING_RING)
+        ring_fd = os.open(ring_path, os.O_RDONLY)
+        try:
+            first_stripe, last_stripe = _region_stripe_span(region)
+            for stripe in range(first_stripe, last_stripe + 1):
+                stripe_first = stripe * ROLLING_STRIPE_FRAMES
+                stripe_last = stripe_first + ROLLING_STRIPE_FRAMES
+                lo = max(first, stripe_first)
+                hi = min(end, stripe_last)
+                if hi <= lo:
+                    continue
+                ring_lo = max(lo, w0)
+                ring_hi = min(hi, w1)
+                if ring_hi <= ring_lo:
+                    continue
+                slot = stripe % self._ring_slots
+                source_offset = slot * self._stripe_bytes \
+                    + (ring_lo - stripe_first) * stride
+                length = (ring_hi - ring_lo) * stride
+                chunk = _pread_all(ring_fd, length, source_offset)
+                destination = (ring_lo - first) * stride
+                output[destination:destination + length] = chunk
+        finally:
+            os.close(ring_fd)
+
+        for existing, existing_pcm in self._entries:
+            existing_end = existing.first_frame + existing.frame_count
+            lo = max(first, existing.first_frame)
+            hi = min(end, existing_end)
+            if hi <= lo:
+                continue
+            source_start = (lo - existing.first_frame) * stride
+            length = (hi - lo) * stride
+            destination = (lo - first) * stride
+            output[destination:destination + length] = \
+                existing_pcm[source_start:source_start + length]
+        return bytes(output)
+
+    def close(self):
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+
+class RollingCapture:
+    """Fixed-capacity rolling interleaved PCM recorder.
+
+    One writer appends strictly sequential 4096-frame stripes; a directory
+    may host one writer and up to two independent reader processes.  The
+    committed window is the newest ``capacity`` stripes and is reported by
+    :meth:`window`; :meth:`snapshot` returns immutable-in-content review
+    views that keep their selected bytes after eviction.
+    """
+
+    def __init__(self, directory, manifest):
+        self.directory = os.path.abspath(directory)
+        self._manifest = manifest
+        self.channels = manifest['channels']
+        self.bits = manifest['bits']
+        self.sample_rate = manifest['rate']
+        self.capacity = manifest['capacity']
+        self._width = self.bits // 8
+        self._stride = self.channels * self._width
+        self._stripe_bytes = ROLLING_STRIPE_FRAMES * self._stride
+        self._ring_slots = self.capacity + 1
+        self._next = manifest['next']
+        self._ring_fd = -1
+        ring_path = os.path.join(self.directory, ROLLING_RING)
+        self._ring_fd = os.open(ring_path, os.O_RDWR)
+
+    # ------------------------------------------------------------- lifecycle
+
+    @classmethod
+    def create(cls, directory, channels, bits, rate, capacity):
+        directory = os.path.abspath(directory)
+        if not os.path.isdir(directory):
+            raise WaveError('rolling capture directory does not exist')
+        if os.listdir(directory):
+            raise WaveError('rolling capture directory must be empty')
+
+        channels = _coerce_int(channels, 'channels')
+        bits = _coerce_int(bits, 'bits')
+        rate = _coerce_int(rate, 'rate')
+        capacity = _coerce_int(capacity, 'capacity')
+        if not 1 <= channels <= 8:
+            raise WaveError('channels must be between 1 and 8')
+        if bits not in (8, 16, 24, 32):
+            raise WaveError('bits must be 8, 16, 24 or 32')
+        if rate < 1:
+            raise WaveError('rate must be positive')
+        if not ROLLING_MIN_CAPACITY <= capacity <= ROLLING_MAX_CAPACITY:
+            raise WaveError(
+                'capacity must be between 128 and 4096 stripes')
+        stripe_bytes = ROLLING_STRIPE_FRAMES * channels * (bits // 8)
+        if capacity * stripe_bytes > ROLLING_MAX_PCM:
+            raise WaveError('rolling window exceeds the 64 MiB PCM limit')
+
+        manifest = {
+            'format': ROLLING_FORMAT,
+            'version': ROLLING_VERSION,
+            'channels': channels,
+            'bits': bits,
+            'rate': rate,
+            'capacity': capacity,
+            'stripe_frames': ROLLING_STRIPE_FRAMES,
+            'bytes_per_stripe': stripe_bytes,
+            'ring_slots': capacity + 1,
+            'next': 0,
+        }
+
+        # The ring is preallocated to capacity+1 slots (the extra slot is the
+        # crash-safe write target of the next append; see module comment).
+        lock = _DirectoryLock(directory, shared=False)
+        try:
+            ring_path = os.path.join(directory, ROLLING_RING)
+            ring_fd = os.open(ring_path, os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                              0o600)
+            try:
+                os.ftruncate(ring_fd, (capacity + 1) * stripe_bytes)
+                os.fsync(ring_fd)
+            finally:
+                os.close(ring_fd)
+            _rolling_write_manifest(directory, manifest)
+        finally:
+            lock.release()
+        return cls(directory, manifest)
+
+    @classmethod
+    def open(cls, directory):
+        directory = os.path.abspath(directory)
+        if not os.path.isfile(os.path.join(directory, ROLLING_MANIFEST)):
+            raise WaveError('not a rolling capture directory')
+        manifest = _rolling_read_manifest(directory)
+        _check_rolling_manifest(manifest)
+
+        lock = _DirectoryLock(directory, shared=False)
+        try:
+            _rolling_cleanup_temps(directory)
+            ring_path = os.path.join(directory, ROLLING_RING)
+            expected_size = manifest['ring_slots'] * manifest['bytes_per_stripe']
+            if not os.path.exists(ring_path):
+                ring_fd = os.open(ring_path, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    os.ftruncate(ring_fd, expected_size)
+                    os.fsync(ring_fd)
+                finally:
+                    os.close(ring_fd)
+            else:
+                ring_fd = os.open(ring_path, os.O_RDWR)
+                try:
+                    if os.fstat(ring_fd).st_size < expected_size:
+                        os.ftruncate(ring_fd, expected_size)
+                        os.fsync(ring_fd)
+                finally:
+                    os.close(ring_fd)
+        finally:
+            lock.release()
+        return cls(directory, manifest)
+
+    def close(self):
+        if self._ring_fd >= 0:
+            try:
+                os.close(self._ring_fd)
+            except OSError:
+                pass
+            self._ring_fd = -1
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    # ---------------------------------------------------------------- window
+
+    def window(self):
+        """Return the current readable absolute half-open frame interval.
+
+        A newly opened view can request exactly the frames in this interval.
+        An empty recording returns ``(0, 0)``.
+        """
+        manifest = _rolling_read_manifest(self.directory)
+        return _window_bounds(manifest)
+
+    # ---------------------------------------------------------------- append
+
+    def append(self, first_frame, pcm):
+        """Append the stripe immediately following the last confirmed stripe.
+
+        ``first_frame`` must be a 4096-frame boundary and ``pcm`` exactly one
+        stripe of raw interleaved PCM.  Returns ``'ok'`` for a new stripe and
+        ``'duplicate'`` for an identical retry of the last confirmed stripe.
+        Any illegal input, skipped sequence number, stale retransmission or
+        same-start/different-content retry raises :class:`WaveError` with
+        the window and all confirmed bytes unchanged.
+        """
+        first_frame = _coerce_int(first_frame, 'first_frame')
+        if first_frame < 0 or first_frame % ROLLING_STRIPE_FRAMES != 0:
+            raise WaveError(
+                'first_frame must be a non-negative multiple of 4096')
+        stripe_index = first_frame // ROLLING_STRIPE_FRAMES
+        if stripe_index >= ROLLING_MAX_STRIPES:
+            raise WaveError('recording exceeds the 2^48-frame limit')
+        if isinstance(pcm, str) or not isinstance(
+                pcm, (bytes, bytearray, memoryview)):
+            raise WaveError('pcm must be raw interleaved PCM bytes')
+        pcm = bytes(pcm)
+        if len(pcm) != self._stripe_bytes:
+            raise WaveError(
+                f'pcm must be exactly one stripe '
+                f'({self._stripe_bytes} bytes), got {len(pcm)}')
+
+        lock = _DirectoryLock(self.directory, shared=False)
+        try:
+            manifest = _rolling_read_manifest(self.directory)
+            _check_rolling_manifest(manifest)
+            if manifest['channels'] != self.channels \
+                    or manifest['bits'] != self.bits \
+                    or manifest['capacity'] != self.capacity:
+                raise WaveError('rolling capture geometry mismatch')
+            next_stripe = manifest['next']
+
+            if next_stripe == 0:
+                if stripe_index != 0:
+                    raise WaveError('the first stripe must start at frame 0')
+                outcome = STATUS_OK
+            elif stripe_index == next_stripe - 1:
+                # The only idempotent retry the protocol accepts: the last
+                # confirmed stripe, same start and byte-identical content.
+                last_slot = (next_stripe - 1) % self._ring_slots
+                last_pcm = _pread_all(
+                    self._ring_fd, self._stripe_bytes,
+                    last_slot * self._stripe_bytes)
+                if last_pcm != pcm:
+                    raise WaveError(
+                        'same stripe start with different PCM content')
+                return 'duplicate'
+            elif stripe_index == next_stripe:
+                outcome = STATUS_OK
+            elif stripe_index < next_stripe - 1:
+                raise WaveError(
+                    f'stripe {stripe_index} is older than the last confirmed '
+                    f'stripe {next_stripe - 1}: stale retransmission rejected')
+            else:
+                raise WaveError(
+                    f'stripe sequence gap: expected stripe {next_stripe} '
+                    f'(frame {next_stripe * ROLLING_STRIPE_FRAMES}), '
+                    f'got stripe {stripe_index}')
+
+            slot = stripe_index % self._ring_slots
+            _pwrite_all(self._ring_fd, pcm, slot * self._stripe_bytes)
+            os.fsync(self._ring_fd)
+            # Test-only crash point: the new stripe is fully written and
+            # durable in the ring, but the manifest commit has not happened.
+            _rolling_crash_hook('after-ring-fsync')
+
+            new_manifest = dict(manifest)
+            new_manifest['next'] = next_stripe + 1
+            # Single commit point: the atomic manifest replace publishes the
+            # new window (and the one-stripe slide when the window is full).
+            _rolling_write_manifest(self.directory, new_manifest)
+            self._manifest = new_manifest
+            self._next = next_stripe + 1
+            # Test-only crash window: committed and durable, but the receipt
+            # (return value) has not reached the caller.
+            _rolling_crash_hook('after-commit')
+            return outcome
+        except WaveError:
+            raise
+        except OSError as exc:
+            raise WaveError(f'rolling append I/O failure: {exc}') from exc
+        finally:
+            lock.release()
+
+    # -------------------------------------------------------------- snapshot
+
+    def snapshot(self, regions):
+        """Create a fixed review view of 1–8 current-window regions.
+
+        All requested frames must lie inside :meth:`window`; regions together
+        may touch at most 8 distinct stripes.  The returned view owns copies
+        of the selected bytes and supports ``.regions``, ``.read(cue)`` and
+        ``.add(region)`` / ``.close()``.
+        """
+        region_list = _coerce_rolling_regions(regions)
+        spans = [_region_stripe_span(region) for region in region_list]
+        if _merged_stripe_count(spans) > ROLLING_MAX_VIEW_STRIPES:
+            raise WaveError(
+                'a rolling view may cover at most 8 distinct stripes')
+
+        lock = _DirectoryLock(self.directory, shared=True)
+        try:
+            manifest = _rolling_read_manifest(self.directory)
+            w0, w1 = _window_bounds(manifest)
+            for region in region_list:
+                end_frame = region.first_frame + region.frame_count
+                if region.first_frame < w0 or end_frame > w1:
+                    _check_range_against_window(
+                        region.first_frame, end_frame, w0, w1)
+            entries = [
+                (region, _read_region_from_ring(
+                    self._ring_fd, region, self._stride,
+                    self._stripe_bytes, self._ring_slots))
+                for region in region_list
+            ]
+        except WaveError:
+            raise
+        except OSError as exc:
+            raise WaveError(f'rolling snapshot I/O failure: {exc}') from exc
+        finally:
+            lock.release()
+        return RollingView(
+            self.directory, self.channels, self.bits, self.capacity, entries)
+
+
 # ====================================================================== Redaction
 #
 # In-place, crash-safe WAVE redaction.  The archive inode is mutated
